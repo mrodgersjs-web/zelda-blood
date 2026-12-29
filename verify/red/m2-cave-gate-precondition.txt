@@ -1,7 +1,0 @@
-query-v2 test scope=workspace
-zelda.core.ow_sword_caves_heart_gates_edge20 (depth 0, Direct) native
-  fail cases=1: blood failure: assert failed in zelda_core:zelda.core.ow_sword_caves_heart_gates_edge20 (zelda_core/tests/overworld_tests.blood:1257)
-
-  rerun: blood test zelda.core.ow_sword_caves_heart_gates_edge20 --engine native
-listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
-FAIL m2-cave-gate-precondition check_failed

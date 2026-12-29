@@ -1,8 +1,0 @@
-ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
-query-v2 test scope=workspace
-zelda.core.dg_sram_atomic_persistence_and_retry_rollback (depth 0, Direct) native
-  fail cases=1: blood failure: assert failed in zelda_core:zelda.core.dg_sram_atomic_persistence_and_retry_rollback (zelda_core/tests/dungeon_tests.blood:1386)
-
-  rerun: blood test zelda.core.dg_sram_atomic_persistence_and_retry_rollback --engine native
-listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
-FAIL m3-dungeon-sram-postcondition check_failed

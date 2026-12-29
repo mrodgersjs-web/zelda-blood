@@ -1,4 +1,0 @@
-FAIL m6-responsive-promotion-invariant check_failed
-Traceback (most recent call last):
-  File "<string>", line 1, in <module>
-AssertionError: layout_violation [(734, 343, 'pixel', 200, 187.5), (852, 393, 'pixel', 200, 187.5), (863, 360, 'pixel', 200, 187.5), (915, 412, 'pixel', 200, 187.5)]

@@ -1,4 +1,0 @@
-FAIL m6-input-audio-transitions check_failed
-Traceback (most recent call last):
-  File "<string>", line 1, in <module>
-AssertionError: socd_lr_failed 192

@@ -1,7 +1,0 @@
-query-v2 test scope=workspace
-zelda.core.dg_l9_gate_and_keys_preconditions (depth 0, Direct) native
-  fail cases=1: blood failure: assert failed in zelda_core:zelda.core.dg_l9_gate_and_keys_preconditions (zelda_core/tests/dungeon_tests.blood:1211)
-
-  rerun: blood test zelda.core.dg_l9_gate_and_keys_preconditions --engine native
-listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
-FAIL m3-l9-gate-keys-precondition check_failed

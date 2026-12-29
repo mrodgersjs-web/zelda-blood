@@ -1,9 +1,0 @@
-Package {
-    name: "zelda_wasm"
-    caps: []
-    test_caps: []
-    deps: [
-        Dep { name: "zelda_core", source: .Path { path: "../zelda_core" }, caps: [] },
-    ]
-    ffi: Ffi { symbols: ["zelda_*"] }
-}

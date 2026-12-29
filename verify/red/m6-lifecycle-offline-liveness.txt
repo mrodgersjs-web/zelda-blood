@@ -1,4 +1,0 @@
-FAIL m6-lifecycle-offline-liveness check_failed
-Traceback (most recent call last):
-  File "<string>", line 1, in <module>
-AssertionError: sw_scope_failed {'scope': 'http://127.0.0.1:36223/zelda-blood/', 'caches': ['zelda-blood-shell-v1']}

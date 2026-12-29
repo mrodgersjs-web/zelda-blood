@@ -1,8 +1,0 @@
-FAIL m5-liveness check_failed
-query-v2 test scope=workspace
-zelda.core.m5_liveness_fanfares_sfx_restore_and_pause_silence (depth 0, Direct) native
-  fail cases=1: blood failure: assert failed in zelda_core:zelda.core.m5_liveness_fanfares_sfx_restore_and_pause_silence (zelda_core/tests/ppu_apu_tests.blood:1149)
-1 != 0
-
-  rerun: blood test zelda.core.m5_liveness_fanfares_sfx_restore_and_pause_silence --engine native
-listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

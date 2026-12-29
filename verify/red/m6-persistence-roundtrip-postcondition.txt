@@ -1,4 +1,0 @@
-FAIL m6-persistence-roundtrip-postcondition check_failed
-Traceback (most recent call last):
-  File "<string>", line 1, in <module>
-AssertionError: missing_saved_sram
