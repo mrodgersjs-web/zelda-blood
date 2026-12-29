@@ -1,0 +1,8 @@
+query-v2 test scope=workspace
+zelda.core.dg_five_door_types_and_bidirectional_sram (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in zelda_core:zelda.core.dg_five_door_types_and_bidirectional_sram (zelda_core/tests/dungeon_tests.blood:903)
+2 != 3
+
+  rerun: blood test zelda.core.dg_five_door_types_and_bidirectional_sram --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+FAIL m3-doors-puzzles-transitions check_failed

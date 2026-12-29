@@ -1,0 +1,108 @@
+namespace zelda.core
+
+/// Enforces canonical NES $4016 (bits 0..7) + host bit-8 mask and clears opposing D-pad axes (SOCD neutral).
+pub fn sanitize_socd(mask: u32) -> u32 {
+    let clean = mask & BTN_VALID_MASK
+    if (clean & BTN_UD_MASK) == BTN_UD_MASK {
+        clean &= ~BTN_UD_MASK
+    }
+    if (clean & BTN_LR_MASK) == BTN_LR_MASK {
+        clean &= ~BTN_LR_MASK
+    }
+    clean
+}
+
+pub fn InputState.reset(mut inp: InputState) {
+    inp.raw = 0u32
+    inp.prev = 0u32
+    inp.curr = 0u32
+    inp.pressed = 0u32
+    inp.released = 0u32
+}
+
+pub fn InputState.update(mut inp: InputState, raw_mask: u32) {
+    let clean = sanitize_socd(raw_mask)
+    inp.raw = raw_mask
+    inp.prev = inp.curr
+    inp.curr = clean
+    inp.pressed = clean & ~inp.prev
+    inp.released = inp.prev & ~clean
+}
+
+pub fn InputState.held(inp: InputState, btn: u32) -> bool {
+    (inp.curr & btn) != 0u32
+}
+
+pub fn InputState.just_pressed(inp: InputState, btn: u32) -> bool {
+    (inp.pressed & btn) != 0u32
+}
+
+pub fn InputState.just_released(inp: InputState, btn: u32) -> bool {
+    (inp.released & btn) != 0u32
+}
+
+/// Returns only the canonical 8-bit NES $4016 portion (bits 0..7).
+pub fn InputState.nes_mask(inp: InputState) -> u32 {
+    inp.curr & BTN_NES_MASK
+}
+
+/// Resolves held D-pad bits into a single 4-way cardinal Direction (zero diagonals).
+/// When two perpendicular directions are held (e.g. Up + Right):
+/// 1. Prefers the freshly pressed axis for crisp corner turns.
+/// 2. Otherwise preserves `preferred` if still held.
+/// 3. Deterministic tie-break: Vertical before Horizontal (Up > Down > Left > Right).
+pub fn InputState.dpad_direction(inp: InputState, preferred: Direction) -> Option<Direction> {
+    let dpad = inp.curr & BTN_DPAD_MASK
+    if dpad == 0u32 {
+        return .None
+    }
+    if dpad == BTN_UP { return .Some(.Up) }
+    if dpad == BTN_DOWN { return .Some(.Down) }
+    if dpad == BTN_LEFT { return .Some(.Left) }
+    if dpad == BTN_RIGHT { return .Some(.Right) }
+
+    let v_new = (inp.pressed & BTN_UD_MASK) != 0u32
+    let h_new = (inp.pressed & BTN_LR_MASK) != 0u32
+    if v_new && !h_new {
+        return if (dpad & BTN_UP) != 0u32 { .Some(.Up) } else { .Some(.Down) }
+    }
+    if h_new && !v_new {
+        return if (dpad & BTN_LEFT) != 0u32 { .Some(.Left) } else { .Some(.Right) }
+    }
+
+    let pref_bit = match preferred {
+        .Up => BTN_UP
+        .Down => BTN_DOWN
+        .Left => BTN_LEFT
+        .Right => BTN_RIGHT
+    }
+    if (dpad & pref_bit) != 0u32 {
+        return .Some(preferred)
+    }
+
+    if (dpad & BTN_UP) != 0u32 { return .Some(.Up) }
+    if (dpad & BTN_DOWN) != 0u32 { return .Some(.Down) }
+    if (dpad & BTN_LEFT) != 0u32 { return .Some(.Left) }
+    .Some(.Right)
+}
+
+/// Authentic NES Start-subscreen quick-save chord: Up+A (either rising while both held)
+/// or single-controller Select rising edge while on SubscreenPause.
+pub fn is_nes_quicksave_combo(inp: InputState, mode: GameMode) -> bool {
+    if !(mode is .SubscreenPause) {
+        return false
+    }
+    let up_a = inp.held(BTN_UP) && inp.held(BTN_A)
+        && (inp.just_pressed(BTN_UP) || inp.just_pressed(BTN_A))
+    let sel = inp.just_pressed(BTN_SELECT)
+    up_a || sel
+}
+
+/// Dedicated bit-8 Web UI #btn-quicksave rising edge (zero conflict with bits 0..7).
+pub fn is_host_quicksave_pressed(inp: InputState) -> bool {
+    inp.just_pressed(BTN_QUICKSAVE)
+}
+
+pub fn is_quicksave_requested(inp: InputState, mode: GameMode) -> bool {
+    is_host_quicksave_pressed(inp) || is_nes_quicksave_combo(inp, mode)
+}

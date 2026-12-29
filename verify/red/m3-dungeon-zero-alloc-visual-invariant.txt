@@ -1,0 +1,8 @@
+query-v2 test scope=workspace
+zelda.core.dg_render_2c02_and_minimap_visual_parity (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in zelda_core:zelda.core.dg_render_2c02_and_minimap_visual_parity (zelda_core/tests/dungeon_tests.blood:1492)
+102 != 0
+
+  rerun: blood test zelda.core.dg_render_2c02_and_minimap_visual_parity --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+FAIL m3-dungeon-zero-alloc-visual-invariant check_failed

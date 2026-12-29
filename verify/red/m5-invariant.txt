@@ -1,0 +1,20 @@
+FAIL m5-invariant check_failed
+query-v2 test scope=workspace
+zelda.core.m5_invariant_zero_alloc_determinism_and_2c02_purity (depth 0, Direct) native
+  fail cases=1: blood trap: heap_budget_exceeded in zelda_core:zelda.core.apu_synth_frame_800 at zelda_core/src/apu.blood:370
+backtrace:
+  #0 __blood_rt_trap (0x55c4b22fc7d1)
+  #1 std.rt.buf_alloc_zeroed_buf_aligned (0x55c4b23b68a5)
+  #2 std.rt.buf_alloc_zeroed_buf (0x55c4b23a127e)
+  #3 zelda_core_zelda.core.apu_synth_frame_800 (0x55c4b233c6f6)
+  #4 zelda_core_zelda.core.GameState.step_frame (0x55c4b2348c45)
+  #5 zelda_core_zelda.core.m5_run_hot_loop_zero_alloc (0x55c4b2335644)
+  #6 zelda_core_zelda.core.m5_invariant_zero_alloc_determinism_and_2c (0x55c4b23232ca)
+  #7 entry.report (0x55c4b237b7db)
+  #8 main (0x55c4b237bb68)
+  #9 0x7f6bca6f51c9
+  #10 0x7f6bca6f528a
+  #11 _start (0x55c4b22fc624)
+
+  rerun: blood test zelda.core.m5_invariant_zero_alloc_determinism_and_2c02_purity --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

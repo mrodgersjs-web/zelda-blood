@@ -1,0 +1,7 @@
+query-v2 test scope=workspace
+zelda.core.flow_dying_100f_gameover_continue_save_retry_quicksave (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in zelda_core:zelda.core.flow_dying_100f_gameover_continue_save_retry_quicksave (zelda_core/tests/core_flow_tests.blood:968)
+
+  rerun: blood test zelda.core.flow_dying_100f_gameover_continue_save_retry_quicksave --engine native
+listed=0 picked=5 executed=5 passed=4 failed=1 skipped=0 refused=0
+FAIL m1-flow-transitions check_failed

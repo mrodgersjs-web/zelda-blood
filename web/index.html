@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#0d0e12">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="Clean-room 1986 NES Legend of Zelda written in Blood WebAssembly for iPhone, Android, and Desktop.">
+
+  <!-- iOS Safari & Android Chrome Standalone Home-Screen PWA -->
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Zelda Blood">
+
+  <!-- Strictly relative ./ asset URLs (GitHub Pages /zelda-blood/ subpath safe) -->
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon-180.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+  <link rel="stylesheet" href="./styles.css">
+
+  <title>The Legend of Zelda — Blood NES</title>
+</head>
+<body>
+  <div id="app-shell" class="app-shell" data-aspect="pixel" data-controls="auto">
+
+    <!-- Utility Bar (flex row in Portrait/Desktop; left/right corner cells in Mobile Landscape) -->
+    <header class="shell-utils">
+      <div class="brand-badge" aria-hidden="true">
+        <svg class="brand-crest" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <polygon points="12,2 17,11 7,11" fill="#e2b64d"/>
+          <polygon points="7,12 12,21 2,21" fill="#e2b64d"/>
+          <polygon points="17,12 22,21 12,21" fill="#e2b64d"/>
+        </svg>
+        <span class="brand-text">ZELDA</span>
+      </div>
+
+      <div class="util-group util-group-left" role="toolbar" aria-label="Audio and display controls">
+        <button
+          id="btn-mute"
+          class="util-btn"
+          type="button"
+          aria-pressed="false"
+          aria-label="Tap to enable audio"
+          data-audio-state="suspended">
+          <svg class="icon-sound-on" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path d="M4 9v6h4l5 4V5L8 9H4zm12.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z" fill="currentColor"/>
+          </svg>
+          <svg class="icon-sound-off" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path d="M4 9v6h4l5 4V5L8 9H4zm15.59-1.59L18.17 6l-2.59 2.59L13 6l-1.41 1.41L14.17 10l-2.58 2.59L13 14l2.58-2.59L18.17 14l1.42-1.41L17 10l2.59-2.59z" fill="currentColor"/>
+          </svg>
+          <span class="util-badge" aria-hidden="true"></span>
+        </button>
+
+        <button
+          id="btn-aspect"
+          class="util-btn"
+          type="button"
+          aria-pressed="false"
+          aria-label="Toggle aspect ratio between pixel 8:7 and CRT 4:3"
+          data-aspect-mode="pixel">
+          <span class="util-code" aria-hidden="true">8:7</span>
+        </button>
+      </div>
+
+      <div class="util-group util-group-right" role="toolbar" aria-label="Save data and controller controls">
+        <button
+          id="btn-save-export"
+          class="util-btn"
+          type="button"
+          aria-label="Export save file">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path d="M5 20h14v-2H5v2zm7-18L5.33 9h3.84v4h5.66V9h3.84L12 2z" fill="currentColor"/>
+          </svg>
+        </button>
+
+        <!-- Accessible >=44x44 file import control: both <label> AND <input> measure >=44x44 CSS px -->
+        <label class="util-btn util-file-btn" for="input-save-import" id="label-save-import">
+          <input
+            id="input-save-import"
+            type="file"
+            accept=".zsave,.json,application/octet-stream"
+            aria-label="Import save file">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path d="M5 20h14v-2H5v2zm14-11h-4V3H9v6H5l7 7 7-7z" fill="currentColor"/>
+          </svg>
+          <span class="visually-hidden">Import save file</span>
+        </label>
+
+        <button
+          id="btn-controls-toggle"
+          class="util-btn"
+          type="button"
+          aria-pressed="false"
+          aria-label="Toggle virtual controller">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path d="M7 9h2v2h2v2H9v2H7v-2H5v-2h2V9zm9.5 1a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zm2.5 3a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM6 6h12a5 5 0 0 1 5 5v2a5 5 0 0 1-5 5H6a5 5 0 0 1-5-5v-2a5 5 0 0 1 5-5zm0 2a3 3 0 0 0-3 3v2a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3v-2a3 3 0 0 0-3-3H6z" fill="currentColor"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Center Game Screen Landmark -->
+    <main id="game-stage" class="screen-stage">
+      <h1 class="visually-hidden">The Legend of Zelda (Blood NES)</h1>
+      <div class="canvas-bezel">
+        <canvas
+          id="game-canvas"
+          width="256"
+          height="240"
+          tabindex="0"
+          role="application"
+          aria-label="The Legend of Zelda game screen. Arrow keys or WASD to move, X or Space for A, Z for B, Enter or P for Start, Shift for Select, F2 for Quick-Save."></canvas>
+
+        <!-- Boot loading overlay (solid dark panel, hidden immediately after Frame 0 paints) -->
+        <div id="loading-overlay" class="loading-overlay" aria-live="polite">
+          <div class="loading-crest" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="32" height="32" aria-hidden="true">
+              <polygon points="12,2 17,11 7,11" fill="#e2b64d"/>
+              <polygon points="7,12 12,21 2,21" fill="#e2b64d"/>
+              <polygon points="17,12 22,21 12,21" fill="#e2b64d"/>
+            </svg>
+          </div>
+          <p id="loading-text" class="loading-text">Loading cartridge...</p>
+          <div class="loading-track" role="progressbar" aria-label="Loading progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="loading-progressbar">
+            <div id="loading-progress" class="loading-fill"></div>
+          </div>
+        </div>
+
+        <!-- Unobtrusive non-blocking audio unlock cue (pointer-events: none; auto-hides on unlock) -->
+        <div id="audio-hint" class="audio-hint" aria-hidden="true" hidden>
+          Tap to enable sound
+        </div>
+
+        <!-- Non-blocking status toast (solid charcoal, dismissible, no live canvas blur) -->
+        <div id="status-toast" class="status-toast" role="status" hidden>
+          <span id="status-toast-text" class="status-toast-text"></span>
+          <button id="btn-toast-dismiss" class="status-toast-dismiss" type="button" aria-label="Dismiss notification">&times;</button>
+        </div>
+
+        <!-- Capability / network failure / WASM trap recovery card (manual Retry, never auto-reloads) -->
+        <div id="error-card" class="error-card" role="alert" hidden>
+          <h2 id="error-title">Unable to start game</h2>
+          <p id="error-detail"></p>
+          <button id="btn-error-retry" class="error-retry-btn" type="button">Retry</button>
+        </div>
+      </div>
+    </main>
+
+    <!-- Virtual NES Gamepad Deck (2x2 grid in Portrait; display:contents into 3x3 Switch Grid in Mobile Landscape) -->
+    <div id="gamepad-deck" class="gamepad-deck" role="group" aria-label="Virtual NES Controller">
+      <div class="deck-left">
+        <div
+          id="dpad"
+          class="dpad"
+          data-control="dpad"
+          data-active-dir="none"
+          role="group"
+          aria-label="Directional Pad">
+          <span class="dpad-cross" aria-hidden="true">
+            <span class="dpad-arm dpad-arm-up"><span class="dpad-chevron"></span></span>
+            <span class="dpad-arm dpad-arm-right"><span class="dpad-chevron"></span></span>
+            <span class="dpad-arm dpad-arm-down"><span class="dpad-chevron"></span></span>
+            <span class="dpad-arm dpad-arm-left"><span class="dpad-chevron"></span></span>
+            <span class="dpad-pivot"></span>
+          </span>
+        </div>
+      </div>
+
+      <div class="deck-right">
+        <div id="ab-cluster" class="ab-cluster" role="group" aria-label="Action Buttons">
+          <button
+            id="btn-b"
+            class="action-btn action-btn-b"
+            type="button"
+            data-button="b"
+            data-pressed="false"
+            aria-label="B button (Use Item)">
+            <span class="action-cap" aria-hidden="true">B</span>
+          </button>
+          <button
+            id="btn-a"
+            class="action-btn action-btn-a"
+            type="button"
+            data-button="a"
+            data-pressed="false"
+            aria-label="A button (Sword / Confirm)">
+            <span class="action-cap" aria-hidden="true">A</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="deck-meta-left" role="group" aria-label="Select and Quick-Save controls">
+        <button
+          id="btn-select"
+          class="pill-btn"
+          type="button"
+          data-button="select"
+          data-pressed="false"
+          aria-label="Select button (Pause / Menu)">
+          <span class="pill-cap" aria-hidden="true"></span>
+          <span class="pill-label" aria-hidden="true">SELECT</span>
+        </button>
+        <button
+          id="btn-quicksave"
+          class="pill-btn pill-btn-save"
+          type="button"
+          data-button="quicksave"
+          data-pressed="false"
+          aria-label="Quick-Save progress">
+          <span class="pill-cap" aria-hidden="true"></span>
+          <span class="pill-label" aria-hidden="true">SAVE</span>
+        </button>
+      </div>
+
+      <div class="deck-meta-right" role="group" aria-label="Start control">
+        <button
+          id="btn-start"
+          class="pill-btn pill-btn-start"
+          type="button"
+          data-button="start"
+          data-pressed="false"
+          aria-label="Start button (Inventory / Start)">
+          <span class="pill-cap" aria-hidden="true"></span>
+          <span class="pill-label" aria-hidden="true">START</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Desktop Keyboard Legend (hidden on mobile/coarse viewports) -->
+    <footer class="desktop-hints" aria-label="Keyboard shortcuts">
+      <span><kbd>WASD</kbd>/<kbd>Arrows</kbd> Move</span>
+      <span><kbd>X</kbd>/<kbd>Space</kbd> A</span>
+      <span><kbd>Z</kbd>/<kbd>J</kbd> B</span>
+      <span><kbd>Enter</kbd>/<kbd>P</kbd> Start</span>
+      <span><kbd>Shift</kbd> Select</span>
+      <span><kbd>F2</kbd> Save</span>
+    </footer>
+
+    <!-- Centralized persistent screen-reader live region (present on initial load) -->
+    <div id="status-live" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

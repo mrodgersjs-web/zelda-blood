@@ -1,0 +1,8 @@
+query-v2 test scope=workspace
+zelda.core.cb_dual_kill_counter_drops_and_21f_puff_cancellation (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in zelda_core:zelda.core.cb_dual_kill_counter_drops_and_21f_puff_cancellation (zelda_core/tests/combat_ai_tests.blood:607)
+64 != 0
+
+  rerun: blood test zelda.core.cb_dual_kill_counter_drops_and_21f_puff_cancellation --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+FAIL m4-drops-21f-puff-postcondition check_failed

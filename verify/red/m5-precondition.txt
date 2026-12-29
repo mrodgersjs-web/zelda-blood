@@ -1,0 +1,7 @@
+FAIL m5-precondition check_failed
+query-v2 test scope=workspace
+zelda.core.m5_precondition_audio_mutes_priorities_and_guards (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in zelda_core:zelda.core.m5_precondition_audio_mutes_priorities_and_guards (zelda_core/tests/ppu_apu_tests.blood:624)
+
+  rerun: blood test zelda.core.m5_precondition_audio_mutes_priorities_and_guards --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

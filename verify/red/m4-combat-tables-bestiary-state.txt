@@ -1,0 +1,8 @@
+query-v2 test scope=workspace
+zelda.core.cb_overworld_all_10_families_statues_and_raft_safe_zone (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in zelda_core:zelda.core.cb_overworld_all_10_families_statues_and_raft_safe_zone (zelda_core/tests/combat_ai_tests.blood:783)
+24 != 60
+
+  rerun: blood test zelda.core.cb_overworld_all_10_families_statues_and_raft_safe_zone --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+FAIL m4-combat-tables-bestiary-state check_failed

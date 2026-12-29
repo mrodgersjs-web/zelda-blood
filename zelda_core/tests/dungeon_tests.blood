@@ -1,0 +1,3150 @@
+namespace zelda.core
+
+// =========================================================================
+// M3 Complete Dungeon Verification Suite (Features #19-#22)
+// Exhaustive 18-Dungeon Graph & 2^L Adversarial Key-Economy Proofs (INV-1..7),
+// All 5 Door Types, Room Features, Dungeon NPCs/Upgrades, M4 Seams,
+// Atomic SRAM Persistence, 2C02 Visual Parity & Zero-Alloc @budget Proofs.
+// =========================================================================
+
+priv fn dg_test_step_n(mut g: GameState, n: u32, btn: u32) {
+    for _ in 0u32..n {
+        let _ = g.step_frame(btn)
+    }
+}
+
+priv fn dg_test_press_release(mut g: GameState, btn: u32) {
+    let _ = g.step_frame(btn)
+    let _ = g.step_frame(0u32)
+}
+
+priv fn dg_test_start_slot(mut g: GameState, quest2: bool) {
+    let name: [u8; 8] = if quest2 {
+        b"ZELDA   "
+    } else {
+        b"LINK    "
+    }
+    g.save.slots[0u64].register(name)
+    load_slot_into_gameplay(mut g, 0u8)
+    g.clear_save_dirty()
+}
+
+priv fn dg_test_is_2c02_rgb(r: u8, g_c: u8, b: u8) -> bool {
+    for i in 0u64..PAL_2C02_COUNT {
+        let base = i * 3u64
+        if PAL_2C02[base] == r && PAL_2C02[base + 1u64] == g_c && PAL_2C02[base + 2u64] == b {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dg_test_assert_fb_2c02(fb: [u8]) {
+    assert fb.len() >= FRAMEBUFFER_BYTES_U64
+    let non_black: u64 = 0u64
+    for i in 0u64..61_440u64 {
+        let off = i * 4u64
+        assert fb[off + 3u64] == 255u8
+        assert dg_test_is_2c02_rgb(fb[off], fb[off + 1u64], fb[off + 2u64])
+        if fb[off] != 0u8 || fb[off + 1u64] != 0u8 || fb[off + 2u64] != 0u8 {
+            non_black += 1u64
+        }
+    }
+    assert non_black > 500u64
+}
+
+priv fn dg_test_assert_font_text(text: [u8]) {
+    assert text.len() <= 28u64
+    for i in 0u64..text.len() {
+        assert is_valid_name_byte(text[i])
+    }
+}
+
+priv fn dg_test_popcount_u8(v: u8) -> u8 {
+    let c: u8 = 0u8
+    for i in 0u8..8u8 {
+        if (v & (1u8 << i)) != 0u8 {
+            c += 1u8
+        }
+    }
+    c
+}
+
+priv fn dg_test_popcount_u64(v: u64) -> u8 {
+    let c: u8 = 0u8
+    for i in 0u64..64u64 {
+        if (v & (1u64 << i)) != 0u64 {
+            c += 1u8
+        }
+    }
+    c
+}
+
+// --- Side-Aware Moat Helpers for Exhaustive 2^L Solvability Proof (INV-5 & INV-6) ---
+
+priv fn dg_door_side_for_tpl(tpl: u8, dir: Direction) -> u8 {
+    // Side 0 = primary bank; Side 1 = opposite bank across 1-tile Stepladder moat
+    if tpl == DTPL_MOAT_VERTICAL_SPLIT {
+        // Water at tx=6: W door is side 0, N/S/E doors are side 1
+        if dir is .Left { 0u8 } else { 1u8 }
+    } else if tpl == DTPL_MOAT_HORIZONTAL_SPLIT {
+        // Water at ty=6: N/W/E doors are side 0, S door is side 1
+        if dir is .Down { 1u8 } else { 0u8 }
+    } else if tpl == DTPL_PUSH_MOAT_STAIRS {
+        // Water at tx=9: W/N/S doors are side 0, East stairs & push block are side 1
+        if dir is .Right { 1u8 } else { 0u8 }
+    } else {
+        0u8
+    }
+}
+
+priv fn dg_stair_side_for_tpl(tpl: u8) -> u8 {
+    if tpl == DTPL_MOAT_VERTICAL_SPLIT {
+        0u8 // stair at (4,3) -> west of tx=6
+    } else if tpl == DTPL_PUSH_MOAT_STAIRS {
+        1u8 // stair at (11,3) -> east of tx=9
+    } else {
+        0u8
+    }
+}
+
+@derive(Copy, Eq)
+priv struct DgSolverConfig {
+    pub quest: u8 = 1u8
+    pub level: u8 = 1u8
+    pub start_ladder: bool = true
+    pub allow_ladder_pickup: bool = true
+    pub has_bombs: bool = true
+    pub allow_goriya: bool = true
+    pub allow_mugger0: bool = true
+    pub allow_mugger1: bool = true
+    pub allow_l9_gate: bool = true
+}
+
+@derive(Copy, Eq)
+priv struct DgReachResult {
+    pub rooms_mask: u64 = 0u64
+    pub keys_in: u8 = 0u8
+    pub frontier_mask: u8 = 0u8
+    pub got_mag_key: bool = false
+    pub got_primary: bool = false
+    pub got_secondary: bool = false
+    pub all_can_return: bool = true
+}
+
+/// Side-aware, Stepladder-aware, gate-aware BFS for a fixed subset of opened Locked edges.
+priv fn dg_reach_subset(
+    cfg: DgSolverConfig,
+    opened_mask: u8,
+    lock_u: [u8; 8],
+    lock_v: [u8; 8],
+    lock_cnt: u8,
+) -> DgReachResult {
+    let meta = dungeon_meta(cfg.quest, cfg.level)
+    let ladder = cfg.start_ladder
+    let mag_key = false
+
+    let visited_side: [bool; 128] = [false; 128]
+    let rooms_mask: u64 = 0u64
+    let got_primary = false
+    let got_secondary = false
+
+    let all_can_return = true
+    let entry_desc_top = dungeon_room_desc(cfg.quest, cfg.level, meta.entry_room)
+    let entry_side_top = dg_door_side_for_tpl(entry_desc_top.template_id, .Down)
+    let start_node_top = (meta.entry_room << 1u8) | entry_side_top
+
+    // Fixed-point loop (converges in <= 3 passes because ladder/mag_key are monotonic booleans)
+    let changed = true
+    while changed {
+        changed = false
+        let pass_ladder = ladder
+        let pass_mag_key = mag_key
+        for i in 0u64..128u64 {
+            visited_side[i] = false
+        }
+        let q: [u8; 128] = [0u8; 128]
+        let qh: u64 = 0u64
+        let qt: u64 = 0u64
+
+        visited_side[start_node_top.to_u64()] = true
+        q[qt] = start_node_top
+        qt += 1u64
+
+        while qh < qt {
+            let node = q[qh]
+            qh += 1u64
+            let r = node >> 1u8
+            let side = node & 1u8
+            let desc = dungeon_room_desc(cfg.quest, cfg.level, r)
+            if !desc.active {
+                continue
+            }
+
+            // If we have Stepladder, cross freely to the opposite moat bank
+            if pass_ladder {
+                let opp_node = (r << 1u8) | (1u8 - side)
+                if !visited_side[opp_node.to_u64()] {
+                    visited_side[opp_node.to_u64()] = true
+                    q[qt] = opp_node
+                    qt += 1u64
+                }
+            }
+
+            // Gate checks for Shutter-blocking specials
+            let shutter_blocked = match desc.special {
+                .HungryGoriya => !cfg.allow_goriya
+                .Q2Mugger => if desc.aux_param == 0u8 { !cfg.allow_mugger0 } else { !cfg.allow_mugger1 }
+                .L9GateOldMan => !cfg.allow_l9_gate
+                _ => false
+            }
+
+            // Traverse all 4 cardinal doors on the currently accessible bank
+            for di in 0u8..4u8 {
+                let dk = desc.doors[di.to_u64()]
+                if dk is .SolidWall {
+                    continue
+                }
+                if r == meta.entry_room && di == 1u8 {
+                    continue // South Overworld exit
+                }
+                let dir: Direction = match Direction.from_u8(di) {
+                    .Some(d) => d
+                    .None => .Up
+                }
+                if dg_door_side_for_tpl(desc.template_id, dir) != side {
+                    continue
+                }
+                if (dk is .Bombable) && !cfg.has_bombs {
+                    continue
+                }
+                if (dk is .Shutter) && shutter_blocked {
+                    continue
+                }
+                let nbr_opt = dungeon_neighbor_room(r, dir)
+                let .Some(nbr) = nbr_opt else {
+                    continue
+                }
+                if (meta.room_mask & (1u64 << nbr.to_u64())) == 0u64 {
+                    continue
+                }
+                if dk is .Locked {
+                    if !pass_mag_key {
+                        let lo = if r < nbr { r } else { nbr }
+                        let hi = if r < nbr { nbr } else { r }
+                        let edge_open = false
+                        for ei in 0u8..lock_cnt {
+                            if lock_u[ei.to_u64()] == lo && lock_v[ei.to_u64()] == hi {
+                                if (opened_mask & (1u8 << ei)) != 0u8 {
+                                    edge_open = true
+                                }
+                            }
+                        }
+                        if !edge_open {
+                            continue
+                        }
+                    }
+                }
+                let nbr_desc = dungeon_room_desc(cfg.quest, cfg.level, nbr)
+                let arr_side = dg_door_side_for_tpl(nbr_desc.template_id, dir.opposite())
+                let nxt = (nbr << 1u8) | arr_side
+                if !visited_side[nxt.to_u64()] {
+                    visited_side[nxt.to_u64()] = true
+                    q[qt] = nxt
+                    qt += 1u64
+                }
+            }
+
+            // Traverse Stairs (BasementItem or Underground Tunnels) if on accessible bank
+            let st_side = dg_stair_side_for_tpl(desc.template_id)
+            if !(desc.stair_kind is .None) && (st_side == side || pass_ladder) {
+                match desc.stair_kind {
+                    .BasementItem => {
+                        if desc.stair_target == ItemId.Stepladder.to_u8() && cfg.allow_ladder_pickup && !ladder {
+                            ladder = true
+                            changed = true
+                        }
+                        if desc.stair_target == ItemId.MagicalKey.to_u8() && !mag_key {
+                            mag_key = true
+                            changed = true
+                        }
+                        if r == meta.primary_item_room {
+                            got_primary = true
+                        }
+                        if r == meta.secondary_item_room {
+                            got_secondary = true
+                        }
+                    }
+                    .TunnelBidirectional | .TunnelOneWay => {
+                        let dst = desc.stair_target
+                        let dst_desc = dungeon_room_desc(cfg.quest, cfg.level, dst)
+                        let dst_side = dg_stair_side_for_tpl(dst_desc.template_id)
+                        let nxt = (dst << 1u8) | dst_side
+                        if !visited_side[nxt.to_u64()] {
+                            visited_side[nxt.to_u64()] = true
+                            q[qt] = nxt
+                            qt += 1u64
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+
+        // State-dependent reverse reachability: EVERY reachable (room, side) MUST return to entry_room
+        // using ONLY edges open under (cfg, opened_mask, pass_ladder, pass_mag_key) -> zero traps!
+        let can_ret: [bool; 128] = [false; 128]
+        can_ret[start_node_top.to_u64()] = true
+        let rev_changed = true
+        while rev_changed {
+            rev_changed = false
+            for u_idx in 0u64..128u64 {
+                if !visited_side[u_idx] || can_ret[u_idx] {
+                    continue
+                }
+                let u = u_idx.to_u8()
+                let r = u >> 1u8
+                let side = u & 1u8
+                let desc = dungeon_room_desc(cfg.quest, cfg.level, r)
+                if !desc.active {
+                    continue
+                }
+                let ok = false
+                if pass_ladder && can_ret[((r << 1u8) | (1u8 - side)).to_u64()] {
+                    ok = true
+                }
+                let shutter_blocked = match desc.special {
+                    .HungryGoriya => !cfg.allow_goriya
+                    .Q2Mugger => if desc.aux_param == 0u8 { !cfg.allow_mugger0 } else { !cfg.allow_mugger1 }
+                    .L9GateOldMan => !cfg.allow_l9_gate
+                    _ => false
+                }
+                if !ok {
+                    for di in 0u8..4u8 {
+                        let dk = desc.doors[di.to_u64()]
+                        if dk is .SolidWall {
+                            continue
+                        }
+                        if r == meta.entry_room && di == 1u8 {
+                            continue
+                        }
+                        let dir: Direction = match Direction.from_u8(di) {
+                            .Some(d) => d
+                            .None => .Up
+                        }
+                        if dg_door_side_for_tpl(desc.template_id, dir) != side {
+                            continue
+                        }
+                        if (dk is .Bombable) && !cfg.has_bombs {
+                            continue
+                        }
+                        if (dk is .Shutter) && shutter_blocked {
+                            continue
+                        }
+                        let nbr_opt = dungeon_neighbor_room(r, dir)
+                        let .Some(nbr) = nbr_opt else {
+                            continue
+                        }
+                        if (meta.room_mask & (1u64 << nbr.to_u64())) == 0u64 {
+                            continue
+                        }
+                        if dk is .Locked {
+                            if !pass_mag_key {
+                                let lo = if r < nbr { r } else { nbr }
+                                let hi = if r < nbr { nbr } else { r }
+                                let edge_open = false
+                                for ei in 0u8..lock_cnt {
+                                    if lock_u[ei.to_u64()] == lo && lock_v[ei.to_u64()] == hi {
+                                        if (opened_mask & (1u8 << ei)) != 0u8 {
+                                            edge_open = true
+                                        }
+                                    }
+                                }
+                                if !edge_open {
+                                    continue
+                                }
+                            }
+                        }
+                        let nbr_desc = dungeon_room_desc(cfg.quest, cfg.level, nbr)
+                        let arr_side = dg_door_side_for_tpl(nbr_desc.template_id, dir.opposite())
+                        if can_ret[((nbr << 1u8) | arr_side).to_u64()] {
+                            ok = true
+                            break
+                        }
+                    }
+                }
+                if !ok && (desc.stair_kind is .TunnelBidirectional | .TunnelOneWay) {
+                    let st_side = dg_stair_side_for_tpl(desc.template_id)
+                    if st_side == side || pass_ladder {
+                        let dst = desc.stair_target
+                        let dst_desc = dungeon_room_desc(cfg.quest, cfg.level, dst)
+                        let dst_side = dg_stair_side_for_tpl(dst_desc.template_id)
+                        if can_ret[((dst << 1u8) | dst_side).to_u64()] {
+                            ok = true
+                        }
+                    }
+                }
+                if ok {
+                    can_ret[u_idx] = true
+                    rev_changed = true
+                }
+            }
+        }
+        for u_idx in 0u64..128u64 {
+            if visited_side[u_idx] && !can_ret[u_idx] {
+                all_can_return = false
+            }
+        }
+
+        rooms_mask = 0u64
+        for r in 0u8..64u8 {
+            if visited_side[(r << 1u8).to_u64()] || visited_side[((r << 1u8) | 1u8).to_u64()] {
+                rooms_mask |= 1u64 << r.to_u64()
+            }
+        }
+    }
+
+    // Count obtainable keys & frontier of locked edges touching accessible banks
+    let keys_in: u8 = 0u8
+    let frontier_mask: u8 = 0u8
+    for r in 0u8..64u8 {
+        if (rooms_mask & (1u64 << r.to_u64())) == 0u64 {
+            continue
+        }
+        let desc = dungeon_room_desc(cfg.quest, cfg.level, r)
+        if r == meta.primary_item_room && (desc.stair_kind is .None) {
+            got_primary = true
+        }
+        if r == meta.secondary_item_room && (desc.stair_kind is .None) {
+            got_secondary = true
+        }
+        if desc.pickup is .SmallKeyFloor | .SmallKeyClear {
+            if desc.template_id != DTPL_MOAT_CENTER_ISLET || ladder {
+                keys_in += 1u8
+            }
+        }
+        for di in 0u8..4u8 {
+            if !(desc.doors[di.to_u64()] is .Locked) {
+                continue
+            }
+            let dir: Direction = match Direction.from_u8(di) {
+                .Some(d) => d
+                .None => .Up
+            }
+            let dside = dg_door_side_for_tpl(desc.template_id, dir)
+            if !visited_side[((r << 1u8) | dside).to_u64()] {
+                continue
+            }
+            if dungeon_neighbor_room(r, dir) is .Some(nbr) {
+                let lo = if r < nbr { r } else { nbr }
+                let hi = if r < nbr { nbr } else { r }
+                for ei in 0u8..lock_cnt {
+                    if lock_u[ei.to_u64()] == lo && lock_v[ei.to_u64()] == hi {
+                        if (opened_mask & (1u8 << ei)) == 0u8 {
+                            frontier_mask |= 1u8 << ei
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    DgReachResult {
+        rooms_mask: rooms_mask
+        keys_in: keys_in
+        frontier_mask: frontier_mask
+        got_mag_key: mag_key
+        got_primary: got_primary
+        got_secondary: got_secondary
+        all_can_return: all_can_return
+    }
+}
+
+priv fn dg_collect_locked_edges(quest: u8, level: u8, mut lock_u: [u8], mut lock_v: [u8]) -> u8 {
+    let meta = dungeon_meta(quest, level)
+    let cnt: u8 = 0u8
+    for n in 0u8..meta.room_count {
+        let desc = dungeon_nth_room_desc(quest, level, n)
+        for di in 0u8..4u8 {
+            if !(desc.doors[di.to_u64()] is .Locked) {
+                continue
+            }
+            let dir: Direction = match Direction.from_u8(di) {
+                .Some(d) => d
+                .None => .Up
+            }
+            if dungeon_neighbor_room(desc.room_id, dir) is .Some(nbr) {
+                let lo = if desc.room_id < nbr { desc.room_id } else { nbr }
+                let hi = if desc.room_id < nbr { nbr } else { desc.room_id }
+                let exists = false
+                for e in 0u8..cnt {
+                    if lock_u[e.to_u64()] == lo && lock_v[e.to_u64()] == hi {
+                        exists = true
+                    }
+                }
+                if !exists {
+                    assert cnt < 8u8
+                    lock_u[cnt.to_u64()] = lo
+                    lock_v[cnt.to_u64()] = hi
+                    cnt += 1u8
+                }
+            }
+        }
+    }
+    cnt
+}
+
+priv fn dg_verify_adversarial_2_pow_l(cfg: DgSolverConfig) {
+    let meta = dungeon_meta(cfg.quest, cfg.level)
+    let lock_u: [u8; 8] = [0u8; 8]
+    let lock_v: [u8; 8] = [0u8; 8]
+    let lock_cnt = dg_collect_locked_edges(cfg.quest, cfg.level, mut lock_u, mut lock_v)
+    assert lock_cnt <= 7u8
+
+    // Objective rooms mask (Map, Compass, Primary, Secondary, Boss, Triforce/Zelda)
+    let obj_mask: u64 = (1u64 << meta.boss_room.to_u64())
+        | (1u64 << meta.triforce_room.to_u64())
+        | (1u64 << meta.map_room.to_u64())
+        | (1u64 << meta.compass_room.to_u64())
+        | (1u64 << meta.primary_item_room.to_u64())
+    if meta.secondary_item_room < 64u8 {
+        obj_mask |= 1u64 << meta.secondary_item_room.to_u64()
+    }
+
+    // BFS over all reachable locked-door subsets S in 0..(1 << lock_cnt)
+    let seen: [bool; 128] = [false; 128]
+    let sq: [u8; 128] = [0u8; 128]
+    let sh: u64 = 0u64
+    let st: u64 = 0u64
+    seen[0u64] = true
+    sq[st] = 0u8
+    st += 1u64
+
+    while sh < st {
+        let s = sq[sh]
+        sh += 1u64
+        let res = dg_reach_subset(cfg, s, lock_u, lock_v, lock_cnt)
+        // PROVES ZERO STATE-DEPENDENT TRAP ROOMS / ONE-WAY SOFTLOCKS IN EVERY SUBSET S!
+        assert res.all_can_return
+        let spent = dg_test_popcount_u8(s)
+        let all_obj = (res.rooms_mask & obj_mask) == obj_mask && res.got_primary
+            && (meta.secondary_item_room >= 64u8 || res.got_secondary)
+        if !all_obj {
+            // PROVES ZERO SOFTLOCK PATHS UNDER ANY WORST-CASE GREEDY KEY ORDER!
+            assert res.got_mag_key || res.keys_in > spent
+            assert res.frontier_mask != 0u8
+        }
+        if res.got_mag_key || res.keys_in > spent {
+            for ei in 0u8..lock_cnt {
+                if (res.frontier_mask & (1u8 << ei)) != 0u8 {
+                    let ns = s | (1u8 << ei)
+                    if !seen[ns.to_u64()] {
+                        seen[ns.to_u64()] = true
+                        sq[st] = ns
+                        st += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    // With bombs enabled, full_mask must reach ALL meta.room_count active rooms (zero orphans!)
+    if cfg.has_bombs {
+        let full_mask: u8 = ((1u16 << lock_cnt.to_u16()) - 1u16).to_u8()
+        let full_res = dg_reach_subset(cfg, full_mask, lock_u, lock_v, lock_cnt)
+        assert full_res.rooms_mask == meta.room_mask
+        assert full_res.keys_in >= lock_cnt || full_res.got_mag_key
+    }
+}
+
+// =========================================================================
+// Test 1: INV-1..INV-4 — All 18 Q1 & Q2 Dungeon Graphs, Metadata, Door
+//         Reciprocity, 401-Room 176-Tile Template Sweep & Reverse BFS
+// =========================================================================
+test "dg_graph_q1_q2_metadata_reciprocity_and_templates" {
+    // Locked struct size invariants
+    assert std.mem.size_of<GameState>() < 1024u64
+    assert std.mem.size_of<DungeonSlotSave>() == 56u64
+    assert std.mem.size_of<DungeonMeta>() <= 64u64
+    assert std.mem.size_of<DungeonRoomDesc>() <= 64u64
+    assert std.mem.size_of<DungeonTileConfig>() <= 64u64
+    assert std.mem.size_of<DungeonState>() <= 64u64
+
+    // Validate all 18 clean-room hints & system NPC dialogues strictly in FONT_5X7 charset
+    for hid in 1u8..=18u8 {
+        dg_test_assert_font_text(dungeon_hint_line1(hid))
+        dg_test_assert_font_text(dungeon_hint_line2(hid))
+    }
+    dg_test_assert_font_text(dungeon_npc_line1(.HungryGoriya, 0u8, false))
+    dg_test_assert_font_text(dungeon_npc_line2(.HungryGoriya, 0u8, false))
+    dg_test_assert_font_text(dungeon_npc_line1(.BombUpgrade, 0u8, false))
+    dg_test_assert_font_text(dungeon_npc_line2(.BombUpgrade, 0u8, false))
+    dg_test_assert_font_text(dungeon_npc_line1(.Q2Mugger, 0u8, false))
+    dg_test_assert_font_text(dungeon_npc_line2(.Q2Mugger, 0u8, false))
+    dg_test_assert_font_text(dungeon_npc_line1(.L9GateOldMan, 0u8, false))
+    dg_test_assert_font_text(dungeon_npc_line2(.L9GateOldMan, 0u8, false))
+    dg_test_assert_font_text(dungeon_npc_line1(.L9GateOldMan, 0u8, true))
+    dg_test_assert_font_text(dungeon_npc_line2(.L9GateOldMan, 0u8, true))
+
+    let total_q1_rooms: u32 = 0u32
+    let total_q2_rooms: u32 = 0u32
+    let tiles_buf = Vec.filled<u8>(ROOM_TILE_COUNT, 0u8)
+    let ow_buf = Vec.filled<u8>(ROOM_TILE_COUNT, 0u8)
+
+    for q in 1u8..=2u8 {
+        for lv in 1u8..=9u8 {
+            let meta = dungeon_meta(q, lv)
+            assert meta.quest == q
+            assert meta.level == lv
+            assert meta.room_count >= 16u8 && meta.room_count <= 35u8
+            if q == 1u8 { total_q1_rooms += meta.room_count.to_u32() } else { total_q2_rooms += meta.room_count.to_u32() }
+
+            // INV-1: Reconstruct room_mask from sorted active room records
+            let built_mask: u64 = 0u64
+            let prev_rid: i32 = -1i32
+            for n in 0u8..meta.room_count {
+                let d = dungeon_nth_room_desc(q, lv, n)
+                assert d.active
+                assert d.room_id < 64u8
+                assert d.room_id.to_i32() > prev_rid
+                prev_rid = d.room_id.to_i32()
+                built_mask |= 1u64 << d.room_id.to_u64()
+                // Binary search lookup must match indexed record bit-for-bit!
+                let looked = dungeon_room_desc(q, lv, d.room_id)
+                assert looked == d
+            }
+            assert built_mask == meta.room_mask
+            assert dg_test_popcount_u64(meta.room_mask) == meta.room_count
+
+            // All landmark rooms must be active
+            assert dungeon_room_desc(q, lv, meta.entry_room).active
+            assert dungeon_room_desc(q, lv, meta.boss_room).active
+            assert dungeon_room_desc(q, lv, meta.triforce_room).active
+            assert dungeon_room_desc(q, lv, meta.map_room).active
+            assert dungeon_room_desc(q, lv, meta.compass_room).active
+            assert dungeon_room_desc(q, lv, meta.primary_item_room).active
+            if meta.secondary_item_room < 64u8 {
+                assert dungeon_room_desc(q, lv, meta.secondary_item_room).active
+            }
+
+            // Entry room South OW exit & dry Overworld return tile match overworld_data.blood
+            let entry_d = dungeon_room_desc(q, lv, meta.entry_room)
+            assert entry_d.doors[1u64] == .Open
+            assert (entry_d.flags & DROOM_FLAG_OW_EXIT) != 0u8
+            let ow_d = overworld_screen_desc(q, meta.ow_exit_screen)
+            assert ow_d.cave_kind == .DungeonGateStub && ow_d.aux_param == lv
+            materialize_overworld_tiles(q, meta.ow_exit_screen, true, mut ow_buf.view_of_mut())
+            assert !collides_terrain(
+                ow_buf.view_of(),
+                meta.ow_exit_tx.to_i32() * 16i32,
+                PLAYFIELD_Y_I32 + meta.ow_exit_ty.to_i32() * 16i32,
+            )
+
+            // INV-2, INV-3, INV-4 across every active room
+            for n in 0u8..meta.room_count {
+                let d = dungeon_nth_room_desc(q, lv, n)
+                assert d.template_id < DTPL_COUNT
+
+                // INV-2: Door reciprocity & zero horizontal wrap
+                for di in 0u8..4u8 {
+                    let dk = d.doors[di.to_u64()]
+                    if (dk is .SolidWall) || (d.room_id == meta.entry_room && di == 1u8) {
+                        continue
+                    }
+                    let dir: Direction = match Direction.from_u8(di) {
+                        .Some(dd) => dd
+                        .None => .Up
+                    }
+                    let nbr_opt = dungeon_neighbor_room(d.room_id, dir)
+                    assert nbr_opt.is_some()
+                    if nbr_opt is .Some(nbr) {
+                        let nd = dungeon_room_desc(q, lv, nbr)
+                        assert nd.active
+                        let back = nd.doors[dir.opposite().to_u8().to_u64()]
+                        if dk is .WalkThrough {
+                            assert q == 2u8
+                            assert (back is .WalkThrough) || (back is .SolidWall)
+                        } else {
+                            assert back == dk
+                        }
+                    }
+                }
+
+                // INV-3: Materialize both initial and opened/pushed states (176 valid TileKind bytes + clear landing zones!)
+                let cfg_init = DungeonTileConfig {
+                    block_pushed: false
+                    stairs_revealed: !(d.stair_kind is .None) && (d.flags & DROOM_FLAG_STAIR_BY_PUSH) == 0u8
+                    npc_present: d.special is .HintOldMan | .HungryGoriya | .BombUpgrade | .Q2Mugger | .L9GateOldMan
+                    block_tx: 255u8
+                    block_ty: 255u8
+                    pad0: 0u8
+                    pad1: 0u8
+                    pad2: 0u8
+                }
+                materialize_dungeon_tiles(d, d.doors, cfg_init, mut tiles_buf.view_of_mut())
+                for ti in 0u64..ROOM_TILE_COUNT {
+                    assert TileKind.from_u8(tiles_buf[ti]).is_some()
+                }
+                // Check all 4 doorway landing zones (INCLUDING opposite side of one-way WalkThrough arrivals!)
+                let inc_wt: [bool; 4] = [false; 4]
+                for di in 0u8..4u8 {
+                    if d.room_id == meta.entry_room && di == 1u8 {
+                        continue
+                    }
+                    let dir: Direction = match Direction.from_u8(di) {
+                        .Some(dd) => dd
+                        .None => .Up
+                    }
+                    if dungeon_neighbor_room(d.room_id, dir) is .Some(nbr) {
+                        if (meta.room_mask & (1u64 << nbr.to_u64())) != 0u64 {
+                            let nd = dungeon_room_desc(q, lv, nbr)
+                            if nd.doors[dir.opposite().to_u8().to_u64()] is .WalkThrough {
+                                inc_wt[di.to_u64()] = true
+                            }
+                        }
+                    }
+                }
+                if !(d.doors[0u64] is .SolidWall) || inc_wt[0u64] {
+                    assert tile_solidity_mask(tiles_buf[2u64 * 16u64 + 7u64]) == SOLID_NONE
+                    assert tile_solidity_mask(tiles_buf[2u64 * 16u64 + 8u64]) == SOLID_NONE
+                    assert tile_solidity_mask(tiles_buf[3u64 * 16u64 + 7u64]) == SOLID_NONE
+                    assert tile_solidity_mask(tiles_buf[3u64 * 16u64 + 8u64]) == SOLID_NONE
+                }
+                if !(d.doors[1u64] is .SolidWall) || inc_wt[1u64] {
+                    assert tile_solidity_mask(tiles_buf[7u64 * 16u64 + 7u64]) == SOLID_NONE
+                    assert tile_solidity_mask(tiles_buf[7u64 * 16u64 + 8u64]) == SOLID_NONE
+                    assert tile_solidity_mask(tiles_buf[8u64 * 16u64 + 7u64]) == SOLID_NONE
+                    assert tile_solidity_mask(tiles_buf[8u64 * 16u64 + 8u64]) == SOLID_NONE
+                }
+                if !(d.doors[2u64] is .SolidWall) || inc_wt[2u64] {
+                    assert tile_solidity_mask(tiles_buf[4u64 * 16u64 + 2u64]) == SOLID_NONE
+                    assert tile_solidity_mask(tiles_buf[5u64 * 16u64 + 2u64]) == SOLID_NONE
+                    assert tile_solidity_mask(tiles_buf[4u64 * 16u64 + 3u64]) == SOLID_NONE
+                    assert tile_solidity_mask(tiles_buf[5u64 * 16u64 + 3u64]) == SOLID_NONE
+                }
+                if !(d.doors[3u64] is .SolidWall) || inc_wt[3u64] {
+                    assert tile_solidity_mask(tiles_buf[4u64 * 16u64 + 12u64]) == SOLID_NONE
+                    assert tile_solidity_mask(tiles_buf[5u64 * 16u64 + 12u64]) == SOLID_NONE
+                    assert tile_solidity_mask(tiles_buf[4u64 * 16u64 + 13u64]) == SOLID_NONE
+                    assert tile_solidity_mask(tiles_buf[5u64 * 16u64 + 13u64]) == SOLID_NONE
+                }
+
+                // 401-room class-sweep invariants (Fixes 7 & 8):
+                // 1) Zero Bombable doors in HintOldMan, L9GateOldMan, or ZeldaRoom
+                if d.special is .HintOldMan | .L9GateOldMan | .ZeldaRoom {
+                    for di in 0u64..4u64 {
+                        assert !(d.doors[di] is .Bombable)
+                    }
+                }
+                // 2) PushBlockShutter / PushBlockStairs / DarkPushBlock door, stair & template consistency
+                let has_any_shutter = (d.doors[0u64] is .Shutter)
+                    || (d.doors[1u64] is .Shutter)
+                    || (d.doors[2u64] is .Shutter)
+                    || (d.doors[3u64] is .Shutter)
+                let (ptx, pty, pmask) = dungeon_template_push(d.template_id)
+                if d.special is .PushBlockShutter {
+                    assert has_any_shutter
+                    assert ptx < 16u8
+                } else if d.special is .PushBlockStairs {
+                    assert (d.flags & DROOM_FLAG_STAIR_BY_PUSH) != 0u8
+                    assert !(d.stair_kind is .None)
+                    assert ptx < 16u8
+                } else if d.special is .DarkPushBlock {
+                    assert ptx < 16u8
+                    if (d.flags & DROOM_FLAG_STAIR_BY_PUSH) != 0u8 {
+                        assert !(d.stair_kind is .None)
+                    } else {
+                        assert has_any_shutter
+                    }
+                }
+
+                // Push block approach & slide destination validity
+                if ptx < 16u8 {
+                    assert tiles_buf[pty.to_u64() * 16u64 + ptx.to_u64()] == TileKind.PushBlock.to_u8()
+                    assert pmask != 0u8
+                    for di in 0u8..4u8 {
+                        if (pmask & (1u8 << di)) != 0u8 {
+                            let dir: Direction = match Direction.from_u8(di) {
+                                .Some(dd) => dd
+                                .None => .Up
+                            }
+                            let app_tx = ptx.to_i32() - dir.dx()
+                            let app_ty = pty.to_i32() - dir.dy()
+                            let dst_tx = ptx.to_i32() + dir.dx()
+                            let dst_ty = pty.to_i32() + dir.dy()
+                            assert app_tx >= 2i32 && app_tx <= 13i32 && app_ty >= 2i32 && app_ty <= 8i32
+                            assert dst_tx >= 2i32 && dst_tx <= 13i32 && dst_ty >= 2i32 && dst_ty <= 8i32
+                            assert tiles_buf[app_ty.to_u64() * 16u64 + app_tx.to_u64()] == TileKind.Floor.to_u8()
+                            assert tiles_buf[dst_ty.to_u64() * 16u64 + dst_tx.to_u64()] == TileKind.Floor.to_u8()
+                        }
+                    }
+                }
+
+                // INV-4: Stairs, Basement Items & Tunnels validity + safe return tile
+                if !(d.stair_kind is .None) {
+                    let (stx, sty, rtx, rty) = dungeon_template_stair(d.template_id)
+                    assert stx < 16u8 && sty < 11u8
+                    let cfg_post = DungeonTileConfig {
+                        block_pushed: ptx < 16u8
+                        stairs_revealed: true
+                        npc_present: false
+                        block_tx: if ptx < 16u8 { ptx } else { 255u8 }
+                        block_ty: if ptx < 16u8 { pty + 1u8 } else { 255u8 }
+                        pad0: 0u8
+                        pad1: 0u8
+                        pad2: 0u8
+                    }
+                    materialize_dungeon_tiles(d, d.doors, cfg_post, mut tiles_buf.view_of_mut())
+                    assert tiles_buf[sty.to_u64() * 16u64 + stx.to_u64()] == TileKind.Stairs.to_u8()
+                    assert !collides_terrain(tiles_buf.view_of(), rtx.to_i32() * 16i32, PLAYFIELD_Y_I32 + rty.to_i32() * 16i32)
+
+                    match d.stair_kind {
+                        .BasementItem => {
+                            let it_opt = ItemId.from_u8(d.stair_target)
+                            assert it_opt.is_some()
+                            assert d.stair_target == meta.primary_item.to_u8()
+                                || d.stair_target == meta.secondary_item.to_u8()
+                        }
+                        .TunnelBidirectional => {
+                            let dst = d.stair_target
+                            assert dst < 64u8 && dst != d.room_id
+                            let dd = dungeon_room_desc(q, lv, dst)
+                            assert dd.active && (dd.stair_kind is .TunnelBidirectional) && dd.stair_target == d.room_id
+                        }
+                        .TunnelOneWay => {
+                            assert q == 2u8
+                            let dst = d.stair_target
+                            assert dst < 64u8 && dst != d.room_id
+                            assert dungeon_room_desc(q, lv, dst).active
+                        }
+                        .None => {}
+                    }
+                }
+            }
+
+            // INV-4 Reverse BFS from entry_room: EVERY active room can return to entry_room (0 trap rooms!)
+            let can_ret: [bool; 64] = [false; 64]
+            let rq: [u8; 64] = [0u8; 64]
+            let rh: u64 = 0u64
+            let rt: u64 = 0u64
+            can_ret[meta.entry_room.to_u64()] = true
+            rq[rt] = meta.entry_room
+            rt += 1u64
+            while rh < rt {
+                let target = rq[rh]
+                rh += 1u64
+                for n in 0u8..meta.room_count {
+                    let cand = dungeon_nth_room_desc(q, lv, n)
+                    if can_ret[cand.room_id.to_u64()] {
+                        continue
+                    }
+                    let reaches_target = false
+                    for di in 0u8..4u8 {
+                        if cand.doors[di.to_u64()] is .SolidWall {
+                            continue
+                        }
+                        if cand.room_id == meta.entry_room && di == 1u8 {
+                            continue
+                        }
+                        let dir: Direction = match Direction.from_u8(di) {
+                            .Some(dd) => dd
+                            .None => .Up
+                        }
+                        if dungeon_neighbor_room(cand.room_id, dir) is .Some(nb) {
+                            if nb == target {
+                                reaches_target = true
+                            }
+                        }
+                    }
+                    if (cand.stair_kind is .TunnelBidirectional | .TunnelOneWay) && cand.stair_target == target {
+                        reaches_target = true
+                    }
+                    if reaches_target {
+                        can_ret[cand.room_id.to_u64()] = true
+                        rq[rt] = cand.room_id
+                        rt += 1u64
+                    }
+                }
+            }
+            assert rt == meta.room_count.to_u64()
+        }
+    }
+
+    assert total_q1_rooms == 200u32
+    assert total_q2_rooms == 201u32
+    // M1 regression alignment check on Q1 L1 Eagle
+    assert dungeon_meta(1u8, 1u8).entry_room == 59u8
+    assert dungeon_room_desc(1u8, 1u8, 27u8).doors[0u64] == .Open
+    assert dungeon_room_desc(1u8, 1u8, 19u8).doors[1u64] == .Open
+}
+
+// =========================================================================
+// Test 2: INV-5 & INV-6 — Exhaustive 2^L Adversarial Softlock Proof (All 18)
+//         & Non-Bypass Proofs (Stepladder, Goriya, Mugger, L9 Gate, 0-Bomb)
+// =========================================================================
+test "dg_solvability_bfs_all_18_dungeons_and_non_bypass_gates" {
+    // 1. Exhaustive 2^L adversarial solvability across ALL 18 dungeons!
+    for q in 1u8..=2u8 {
+        for lv in 1u8..=9u8 {
+            // Q1 L1-L4 and Q2 L1-L6 start WITHOUT Stepladder (must pick it up in Q1 L4 / Q2 L6!)
+            let start_ladder = if q == 1u8 { lv >= 5u8 } else { lv >= 7u8 }
+            let cfg = DgSolverConfig {
+                quest: q
+                level: lv
+                start_ladder: start_ladder
+                allow_ladder_pickup: true
+                has_bombs: true
+                allow_goriya: true
+                allow_mugger0: true
+                allow_mugger1: true
+                allow_l9_gate: true
+            }
+            dg_verify_adversarial_2_pow_l(cfg)
+        }
+    }
+
+    // 2. INV-6 Early 0-Bomb non-softlock proof (Q1 L1/L3/L4 & Q2 L1/L2)
+    let zero_bomb_cases: [u8; 10] = [
+        1u8, 1u8,
+        1u8, 3u8,
+        1u8, 4u8,
+        2u8, 1u8,
+        2u8, 2u8,
+    ]
+    for ci in 0u64..5u64 {
+        let cfg = DgSolverConfig {
+            quest: zero_bomb_cases[ci * 2u64]
+            level: zero_bomb_cases[ci * 2u64 + 1u64]
+            start_ladder: false
+            allow_ladder_pickup: true
+            has_bombs: false
+            allow_goriya: true
+            allow_mugger0: true
+            allow_mugger1: true
+            allow_l9_gate: true
+        }
+        dg_verify_adversarial_2_pow_l(cfg)
+    }
+
+    // 3. INV-6 Non-Bypass Proof A: Stepladder Gates (Q1 L4, Q1 L5 Recorder, Q2 L6)
+    let lu: [u8; 8] = [0u8; 8]
+    let lv_arr: [u8; 8] = [0u8; 8]
+    let lc_q1l4 = dg_collect_locked_edges(1u8, 4u8, mut lu, mut lv_arr)
+    let full_q1l4: u8 = ((1u16 << lc_q1l4.to_u16()) - 1u16).to_u8()
+    let r_q1l4 = dg_reach_subset(
+        DgSolverConfig { quest: 1u8, level: 4u8, start_ladder: false, allow_ladder_pickup: false, has_bombs: true, allow_goriya: true, allow_mugger0: true, allow_mugger1: true, allow_l9_gate: true },
+        full_q1l4, lu, lv_arr, lc_q1l4,
+    )
+    assert (r_q1l4.rooms_mask & (1u64 << 11u64)) == 0u64 // Boss Gleeok-2 unreachable without Stepladder!
+    assert (r_q1l4.rooms_mask & (1u64 << 10u64)) == 0u64 // Triforce #4 unreachable!
+
+    let lc_q1l5 = dg_collect_locked_edges(1u8, 5u8, mut lu, mut lv_arr)
+    let full_q1l5: u8 = ((1u16 << lc_q1l5.to_u16()) - 1u16).to_u8()
+    let r_q1l5 = dg_reach_subset(
+        DgSolverConfig { quest: 1u8, level: 5u8, start_ladder: false, allow_ladder_pickup: false, has_bombs: true, allow_goriya: true, allow_mugger0: true, allow_mugger1: true, allow_l9_gate: true },
+        full_q1l5, lu, lv_arr, lc_q1l5,
+    )
+    assert !r_q1l5.got_primary // Recorder stairs across tx=9 chasm unreachable without Stepladder!
+
+    let lc_q2l6 = dg_collect_locked_edges(2u8, 6u8, mut lu, mut lv_arr)
+    let full_q2l6: u8 = ((1u16 << lc_q2l6.to_u16()) - 1u16).to_u8()
+    let r_q2l6 = dg_reach_subset(
+        DgSolverConfig { quest: 2u8, level: 6u8, start_ladder: false, allow_ladder_pickup: false, has_bombs: true, allow_goriya: true, allow_mugger0: true, allow_mugger1: true, allow_l9_gate: true },
+        full_q2l6, lu, lv_arr, lc_q2l6,
+    )
+    assert (r_q2l6.rooms_mask & (1u64 << 5u64)) == 0u64 // Boss Blue Gohma unreachable!
+    assert (r_q2l6.rooms_mask & (1u64 << 6u64)) == 0u64 // Triforce #6 unreachable!
+
+    // 4. INV-6 Non-Bypass Proof B: Hungry Goriya Gates (Q1 L7, Q2 L3, Q2 L8)
+    let goriya_cases: [u8; 6] = [1u8, 7u8, 2u8, 3u8, 2u8, 8u8]
+    for ci in 0u64..3u64 {
+        let q = goriya_cases[ci * 2u64]
+        let lv = goriya_cases[ci * 2u64 + 1u64]
+        let m = dungeon_meta(q, lv)
+        let lc = dg_collect_locked_edges(q, lv, mut lu, mut lv_arr)
+        let fm: u8 = ((1u16 << lc.to_u16()) - 1u16).to_u8()
+        let res = dg_reach_subset(
+            DgSolverConfig { quest: q, level: lv, start_ladder: true, allow_ladder_pickup: true, has_bombs: true, allow_goriya: false, allow_mugger0: true, allow_mugger1: true, allow_l9_gate: true },
+            fm, lu, lv_arr, lc,
+        )
+        assert (res.rooms_mask & (1u64 << m.boss_room.to_u64())) == 0u64
+        assert (res.rooms_mask & (1u64 << m.triforce_room.to_u64())) == 0u64
+    }
+
+    // 5. INV-6 Non-Bypass Proof C: Q2 Mugger Gates (Q2 L4, Q2 L7 Mugger #1 & #2 independently)
+    let lc_q2l4 = dg_collect_locked_edges(2u8, 4u8, mut lu, mut lv_arr)
+    let fm_q2l4: u8 = ((1u16 << lc_q2l4.to_u16()) - 1u16).to_u8()
+    let r_q2l4 = dg_reach_subset(
+        DgSolverConfig { quest: 2u8, level: 4u8, start_ladder: false, allow_ladder_pickup: true, has_bombs: true, allow_goriya: true, allow_mugger0: false, allow_mugger1: true, allow_l9_gate: true },
+        fm_q2l4, lu, lv_arr, lc_q2l4,
+    )
+    assert (r_q2l4.rooms_mask & (1u64 << 11u64)) == 0u64
+    assert (r_q2l4.rooms_mask & (1u64 << 12u64)) == 0u64
+
+    let lc_q2l7 = dg_collect_locked_edges(2u8, 7u8, mut lu, mut lv_arr)
+    let fm_q2l7: u8 = ((1u16 << lc_q2l7.to_u16()) - 1u16).to_u8()
+    let r_q2l7_m0 = dg_reach_subset(
+        DgSolverConfig { quest: 2u8, level: 7u8, start_ladder: true, allow_ladder_pickup: true, has_bombs: true, allow_goriya: true, allow_mugger0: false, allow_mugger1: true, allow_l9_gate: true },
+        fm_q2l7, lu, lv_arr, lc_q2l7,
+    )
+    assert (r_q2l7_m0.rooms_mask & (1u64 << 27u64)) == 0u64
+    let r_q2l7_m1 = dg_reach_subset(
+        DgSolverConfig { quest: 2u8, level: 7u8, start_ladder: true, allow_ladder_pickup: true, has_bombs: true, allow_goriya: true, allow_mugger0: true, allow_mugger1: false, allow_l9_gate: true },
+        fm_q2l7, lu, lv_arr, lc_q2l7,
+    )
+    assert (r_q2l7_m1.rooms_mask & (1u64 << 27u64)) == 0u64
+
+    // 6. INV-6 Non-Bypass Proof D: L9 8-Triforce Entry Gates (BOTH Q1 L9 & Q2 L9)
+    for q in 1u8..=2u8 {
+        let lc = dg_collect_locked_edges(q, 9u8, mut lu, mut lv_arr)
+        let fm: u8 = ((1u16 << lc.to_u16()) - 1u16).to_u8()
+        let res = dg_reach_subset(
+            DgSolverConfig { quest: q, level: 9u8, start_ladder: true, allow_ladder_pickup: true, has_bombs: true, allow_goriya: true, allow_mugger0: true, allow_mugger1: true, allow_l9_gate: false },
+            fm, lu, lv_arr, lc,
+        )
+        assert res.rooms_mask == (1u64 << 59u64)
+    }
+}
+
+// =========================================================================
+// Test 3: Feature #20 — All 5 Dungeon Door Types (Open, Locked + MagKey,
+//         Shutter Slam/Clear, Bombable Wall, Q2 Bidi & One-Way WalkThrough)
+// =========================================================================
+test "dg_five_door_types_and_bidirectional_sram" {
+    let g = GameState.new(11u32)
+    dg_test_start_slot(mut g, false)
+    dungeon_enter(mut g, 1u8)
+    dg_test_step_n(mut g, 24u32, 0u32)
+    assert g.flow.mode == .Dungeon && g.room.screen_id == 59u8
+    assert g.player.autowalk_fp == 0i32
+    assert g.player.x_px() == 120i32 && g.player.y_px() == 192i32
+
+    // 1. Open door: r59 W -> r58 (KeyFloor), collect Key, walk back E -> r59
+    dg_test_step_n(mut g, 34u32, BTN_UP) // up to y=144 (ty=5)
+    dg_test_step_n(mut g, 90u32, BTN_LEFT)
+    dg_test_step_n(mut g, 90u32, 0u32) // settle 64f scroll + 22f autowalk
+    assert g.flow.mode == .Dungeon && g.room.screen_id == 58u8
+    assert g.dungeon.room_pickup_spawned && g.dungeon.room_pickup_item == .Key
+    // Walk onto (7, 5) key pickup at (112, 144)
+    dg_test_step_n(mut g, 70u32, BTN_LEFT)
+    assert g.session.keys == 1u8
+    assert g.working_slot[0u64].dungeons[0u64].is_room_item_taken(58u8)
+    // Return East to r59
+    dg_test_step_n(mut g, 120u32, BTN_RIGHT)
+    dg_test_step_n(mut g, 90u32, 0u32)
+    assert g.room.screen_id == 59u8
+
+    // 2. Open r59 N -> r51, then Locked door (r51 N -> r43): consumes 1 Small Key, sets BOTH (51,Up) & (43,Down) in working_slot!
+    g.player.set_pos_px(120i32, 88i32)
+    assert g.room.doors[0u64] == .Open
+    dg_test_step_n(mut g, 24u32, BTN_UP)
+    dg_test_step_n(mut g, 70u32, 0u32)
+    assert g.room.screen_id == 51u8
+    g.clear_save_dirty()
+    g.player.set_pos_px(120i32, 88i32)
+    assert g.room.doors[0u64] == .Locked
+    dg_test_step_n(mut g, 2u32, BTN_UP)
+    assert g.room.doors[0u64] == .Open
+    assert g.session.keys == 0u8
+    assert !g.is_save_dirty()
+    assert g.working_slot[0u64].dungeons[0u64].is_door_opened(51u8, .Up)
+    assert g.working_slot[0u64].dungeons[0u64].is_door_opened(43u8, .Down)
+    // Walk North into r43 and verify r43's South door is ALREADY Open!
+    dg_test_step_n(mut g, 24u32, BTN_UP)
+    dg_test_step_n(mut g, 70u32, 0u32)
+    assert g.room.screen_id == 43u8
+    assert g.room.doors[1u64] == .Open
+
+    // Walk North through r51 (N=Open) -> r43 -> r35, then test Magical Key on r35 N -> r27 (Locked, 0 keys consumed!)
+    g.room.screen_id = 35u8
+    load_dungeon_room(mut g, 1u8, 35u8)
+    g.session.keys = 3u8
+    g.session.passives_bitmask |= PASSIVE_BIT_MAGICAL_KEY
+    g.player.set_pos_px(120i32, 88i32)
+    assert g.room.doors[0u64] == .Locked
+    dg_test_step_n(mut g, 2u32, BTN_UP)
+    assert g.room.doors[0u64] == .Open
+    assert g.session.keys == 3u8 // Magical Key consumed 0 Small Keys!
+    assert g.working_slot[0u64].dungeons[0u64].is_door_opened(35u8, .Up)
+    assert g.working_slot[0u64].dungeons[0u64].is_door_opened(27u8, .Down)
+
+    // 3. Bombable Wall (r43 E -> r44): Bomb blast opens BOTH (43,Right) & (44,Left)!
+    g.room.screen_id = 43u8
+    load_dungeon_room(mut g, 1u8, 43u8)
+    assert g.room.doors[3u64] == .Bombable
+    g.session.b_items_bitmask |= BITEM_BIT_BOMB
+    g.session.bombs = 4u8
+    g.session.equipped_b = 2u8
+    g.clear_save_dirty()
+    // Bombing a SolidWall (r43 S is Open, try r51 E which is SolidWall later; here test r43 E bombable)
+    g.player.set_pos_px(208i32, 144i32)
+    g.player.dir = .Right
+    dg_test_press_release(mut g, BTN_B)
+    dg_test_step_n(mut g, 48u32, 0u32)
+    assert g.room.doors[3u64] == .Open
+    assert !g.is_save_dirty()
+    assert g.working_slot[0u64].dungeons[0u64].is_door_opened(43u8, .Right)
+    assert g.working_slot[0u64].dungeons[0u64].is_door_opened(44u8, .Left)
+    // Verify bombing SolidWall in r44 (N/S/E are SolidWall) does NOTHING!
+    dg_test_step_n(mut g, 30u32, BTN_RIGHT)
+    dg_test_step_n(mut g, 90u32, 0u32)
+    assert g.room.screen_id == 44u8 && g.room.doors[2u64] == .Open
+    g.clear_save_dirty()
+    assert !dungeon_try_bomb_wall(mut g, 7u8, 1u8)
+    assert !dungeon_try_bomb_wall(mut g, 14u8, 5u8)
+    assert g.room.doors[0u64] == .SolidWall && g.room.doors[3u64] == .SolidWall
+    assert !g.is_save_dirty()
+
+    // 3b. Fix 7 Regression: HintOldMan (Q1 L9 r42) & ZeldaRoom (Q1 L9 r03) refuse all Bomb blasts!
+    let gl9 = GameState.new(12u32)
+    dg_test_start_slot(mut gl9, false)
+    gl9.session.triforce_mask = TRIFORCE_ALL_8_MASK
+    dungeon_enter(mut gl9, 9u8)
+    dg_test_step_n(mut gl9, 24u32, 0u32)
+    gl9.room.screen_id = 42u8
+    load_dungeon_room(mut gl9, 9u8, 42u8)
+    assert gl9.room.doors[0u64] == .SolidWall
+    assert !dungeon_try_bomb_wall(mut gl9, 7u8, 1u8)
+    assert !dungeon_try_bomb_wall(mut gl9, 7u8, 9u8)
+    assert !dungeon_try_bomb_wall(mut gl9, 1u8, 5u8)
+    gl9.room.screen_id = 3u8
+    load_dungeon_room(mut gl9, 9u8, 3u8)
+    assert !dungeon_try_bomb_wall(mut gl9, 7u8, 1u8)
+    assert !dungeon_try_bomb_wall(mut gl9, 14u8, 5u8)
+
+    // 4. Shutter Door (r27 E -> r28): M4 active_enemies slams shut on autowalk completion, opens on enemies cleared!
+    g.room.screen_id = 27u8
+    load_dungeon_room(mut g, 1u8, 27u8)
+    assert g.room.doors[3u64] == .Shutter
+    dungeon_on_room_enemies_cleared(mut g)
+    assert g.room.doors[3u64] == .Open
+    g.player.set_pos_px(240i32, 144i32)
+    dg_test_step_n(mut g, 2u32, BTN_RIGHT)
+    assert g.flow.mode == .ScrollTransition
+    dg_test_step_n(mut g, 64u32, 0u32) // scroll finishes -> r28 W shutter held open during autowalk
+    assert g.flow.mode == .Dungeon && g.room.screen_id == 28u8
+    assert g.room.doors[2u64] == .Open
+    g.room.active_enemies = 2u8 // M4 enemy presence causes authentic entry shutter slam!
+    dg_test_step_n(mut g, 22u32, 0u32) // autowalk finishes -> W shutter slams shut!
+    assert g.player.autowalk_fp == 0i32
+    assert g.room.doors[2u64] == .Shutter
+    assert g.room_tiles[5u64 * 16u64 + 1u64] == TileKind.DoorShutter.to_u8()
+    assert !g.dungeon.room_pickup_spawned
+    // Clear enemies -> opens W shutter AND spawns Boomerang!
+    dungeon_on_room_enemies_cleared(mut g)
+    assert g.room.doors[2u64] == .Open
+    assert g.room_tiles[5u64 * 16u64 + 1u64] == TileKind.DoorOpen.to_u8()
+    assert g.dungeon.room_pickup_spawned && g.dungeon.room_pickup_item == .Boomerang
+
+    // 4b. Fix 3 Regression: Dead-end r25 (Q1 L1 r26 -> r25) live M4 enemy spawn + shutter slam & clear!
+    let gr25 = GameState.new(13u32)
+    dg_test_start_slot(mut gr25, false)
+    dungeon_enter(mut gr25, 1u8)
+    dg_test_step_n(mut gr25, 24u32, 0u32)
+    gr25.room.screen_id = 26u8
+    load_dungeon_room(mut gr25, 1u8, 26u8)
+    assert gr25.room.active_enemies > 0u8 // Live M4 Stalfos spawn in r26!
+    gr25.player.set_pos_px(80i32, 160i32)
+    dg_test_step_n(mut gr25, 20u32, BTN_UP) // Push blocked while Stalfos alive!
+    assert !gr25.dungeon.block_pushed && gr25.room.doors[2u64] == .Shutter
+    dungeon_on_room_enemies_cleared(mut gr25)
+    dg_test_step_n(mut gr25, 20u32, BTN_UP) // After clear -> 12f push opens West shutter to r25!
+    assert gr25.room.doors[2u64] == .Open
+    gr25.player.set_pos_px(32i32, 144i32)
+    dg_test_step_n(mut gr25, 26u32, BTN_LEFT)
+    dg_test_step_n(mut gr25, 90u32, 0u32) // settle scroll + autowalk in r25 (live M4 Keese!)
+    assert gr25.room.screen_id == 25u8
+    assert gr25.room.active_enemies > 0u8
+    assert gr25.room.doors[3u64] == .Shutter // Live M4 Keese slam entry-side East shutter shut!
+    dg_test_step_n(mut gr25, 30u32, BTN_RIGHT)
+    assert gr25.room.screen_id == 25u8 // Blocked until Keese cleared!
+    dungeon_on_room_enemies_cleared(mut gr25)
+    assert gr25.room.doors[3u64] == .Open
+    // Collect Floor Key in r25 and walk cleanly back East to r26!
+    gr25.player.set_pos_px(112i32, 144i32)
+    let _ = gr25.step_frame(0u32)
+    assert gr25.session.keys == 1u8
+    dg_test_step_n(mut gr25, 90u32, BTN_RIGHT)
+    dg_test_step_n(mut gr25, 90u32, 0u32)
+    assert gr25.room.screen_id == 26u8 // Escaped r25 cleanly!
+    // Reset dungeon history and re-enter r25: live M4 Keese respawn & slam East shutter shut again!
+    reset_dungeon_history(mut gr25)
+    load_dungeon_room(mut gr25, 1u8, 26u8)
+    dungeon_on_room_enemies_cleared(mut gr25)
+    gr25.player.set_pos_px(80i32, 160i32)
+    dg_test_step_n(mut gr25, 20u32, BTN_UP)
+    assert gr25.room.doors[2u64] == .Open
+    gr25.player.set_pos_px(0i32, 144i32)
+    dg_test_step_n(mut gr25, 2u32, BTN_LEFT)
+    assert gr25.flow.mode == .ScrollTransition
+    dg_test_step_n(mut gr25, 64u32, 0u32) // scroll finishes into r25
+    assert gr25.flow.mode == .Dungeon && gr25.room.screen_id == 25u8
+    assert gr25.room.active_enemies > 0u8
+    dg_test_step_n(mut gr25, 24u32, 0u32) // autowalk finishes -> East shutter SLAMS shut!
+    assert gr25.room.doors[3u64] == .Shutter
+    assert gr25.audio.sfx_id == .ShutterSlam || gr25.room_tiles[5u64 * 16u64 + 14u64] == TileKind.DoorShutter.to_u8()
+    dg_test_step_n(mut gr25, 40u32, BTN_RIGHT)
+    assert gr25.room.screen_id == 25u8 // Blocked by closed East shutter!
+    dungeon_on_room_enemies_cleared(mut gr25)
+    assert gr25.room.doors[3u64] == .Open
+
+    // 4c. Fix 2 Regression: Room-bounce NEVER causes phantom hist_cleared bypass (SmallKeyClear & Shutter)!
+    let gph = GameState.new(14u32)
+    dg_test_start_slot(mut gph, false)
+    dungeon_enter(mut gph, 1u8)
+    dg_test_step_n(mut gph, 24u32, 0u32)
+    // Bounce r59 -> r60 -> r59 -> r60 without clearing enemies: SmallKeyClear must NEVER spawn!
+    gph.player.set_pos_px(208i32, 144i32)
+    dg_test_step_n(mut gph, 30u32, BTN_RIGHT)
+    dg_test_step_n(mut gph, 90u32, 0u32)
+    assert gph.room.screen_id == 60u8 && !gph.dungeon.room_pickup_spawned
+    dg_test_step_n(mut gph, 30u32, BTN_LEFT)
+    dg_test_step_n(mut gph, 90u32, 0u32)
+    assert gph.room.screen_id == 59u8
+    dg_test_step_n(mut gph, 30u32, BTN_RIGHT)
+    dg_test_step_n(mut gph, 90u32, 0u32)
+    assert gph.room.screen_id == 60u8
+    assert !gph.dungeon.room_pickup_spawned
+    assert !gph.dungeon.enemies_cleared
+    gph.player.set_pos_px(112i32, 144i32)
+    let _ = gph.step_frame(0u32)
+    assert gph.session.keys == 0u8
+    // Bounce r27 -> r35 -> r27 without clearing enemies: East shutter must STAY closed!
+    gph.session.keys = 1u8
+    gph.room.screen_id = 35u8
+    load_dungeon_room(mut gph, 1u8, 35u8)
+    assert dungeon_try_unlock_door(mut gph, .Up)
+    gph.room.screen_id = 27u8
+    load_dungeon_room(mut gph, 1u8, 27u8)
+    assert gph.room.doors[3u64] == .Shutter
+    gph.player.set_pos_px(120i32, 192i32)
+    dg_test_step_n(mut gph, 24u32, BTN_DOWN)
+    dg_test_step_n(mut gph, 70u32, 0u32)
+    assert gph.room.screen_id == 35u8
+    gph.player.set_pos_px(120i32, 88i32)
+    dg_test_step_n(mut gph, 24u32, BTN_UP)
+    dg_test_step_n(mut gph, 70u32, 0u32)
+    assert gph.room.screen_id == 27u8
+    assert gph.room.doors[3u64] == .Shutter // Still CLOSED! No phantom clear!
+    // Genuine clear via dungeon_on_room_enemies_cleared DOES persist across bounce r27 -> r35 -> r27!
+    dungeon_on_room_enemies_cleared(mut gph)
+    assert gph.room.doors[3u64] == .Open
+    gph.player.set_pos_px(120i32, 192i32)
+    dg_test_step_n(mut gph, 24u32, BTN_DOWN)
+    dg_test_step_n(mut gph, 70u32, 0u32)
+    assert gph.room.screen_id == 35u8
+    gph.player.set_pos_px(120i32, 88i32)
+    dg_test_step_n(mut gph, 24u32, BTN_UP)
+    dg_test_step_n(mut gph, 70u32, 0u32)
+    assert gph.room.screen_id == 27u8 && gph.room.doors[3u64] == .Open
+
+    // 5. Q2 Walk-Through Walls (Bidi Q2 L2 r34<->r35 & r29<->r21 [Fix 1], plus 1-Way Q2 L6 r44->r36!)
+    let gq2 = GameState.new(22u32)
+    dg_test_start_slot(mut gq2, true)
+    dungeon_enter(mut gq2, 2u8)
+    dg_test_step_n(mut gq2, 24u32, 0u32)
+    gq2.room.screen_id = 34u8
+    load_dungeon_room(mut gq2, 2u8, 34u8)
+    assert gq2.room.doors[3u64] == .WalkThrough
+    // Edge Case #23: Bombing a Walk-Through wall has ZERO effect!
+    assert !dungeon_try_bomb_wall(mut gq2, 14u8, 5u8)
+    assert gq2.room.doors[3u64] == .WalkThrough
+    // Walk straight East through Walk-Through wall r34 -> r35
+    gq2.player.set_pos_px(208i32, 144i32)
+    dg_test_step_n(mut gq2, 30u32, BTN_RIGHT)
+    dg_test_step_n(mut gq2, 90u32, 0u32)
+    assert gq2.room.screen_id == 35u8 && gq2.player.x_px() == 32i32
+    // Walk back West through bidirectional Walk-Through wall r35 -> r34
+    dg_test_step_n(mut gq2, 30u32, BTN_LEFT)
+    dg_test_step_n(mut gq2, 90u32, 0u32)
+    assert gq2.room.screen_id == 34u8 && gq2.player.x_px() == 208i32
+
+    // Fix 1 Regression: Q2 L2 r29 <-> r21 is bidirectional (0-bomb safe return from r21!)
+    gq2.room.screen_id = 29u8
+    load_dungeon_room(mut gq2, 2u8, 29u8)
+    assert gq2.room.doors[0u64] == .WalkThrough
+    gq2.player.set_pos_px(120i32, 88i32)
+    dg_test_step_n(mut gq2, 24u32, BTN_UP)
+    dg_test_step_n(mut gq2, 70u32, 0u32)
+    assert gq2.room.screen_id == 21u8 && gq2.player.y_px() == 192i32
+    assert gq2.room.doors[1u64] == .WalkThrough // Bidirectional! 0-bomb safe return to r29!
+    dg_test_step_n(mut gq2, 24u32, BTN_DOWN)
+    dg_test_step_n(mut gq2, 70u32, 0u32)
+    assert gq2.room.screen_id == 29u8
+
+    // Authentic One-Way Walk-Through Wall (zero-trap): Q2 L6 r44 (N=WalkThrough) -> r36 (S=SolidWall)!
+    dungeon_enter(mut gq2, 6u8)
+    dg_test_step_n(mut gq2, 24u32, 0u32)
+    gq2.room.screen_id = 44u8
+    load_dungeon_room(mut gq2, 6u8, 44u8)
+    assert gq2.room.doors[0u64] == .WalkThrough
+    gq2.player.set_pos_px(120i32, 88i32)
+    dg_test_step_n(mut gq2, 24u32, BTN_UP)
+    dg_test_step_n(mut gq2, 70u32, 0u32)
+    assert gq2.room.screen_id == 36u8
+    assert gq2.player.y_px() == 192i32
+    assert gq2.room.doors[1u64] == .SolidWall // One-way: cannot walk back South!
+    assert !collides_terrain(gq2.room_tiles.view_of(), gq2.player.x_px(), gq2.player.y_px())
+    dg_test_step_n(mut gq2, 20u32, BTN_DOWN)
+    assert gq2.room.screen_id == 36u8 && gq2.player.y_px() == 192i32
+    // Verify safe escape West out of r36 -> r35 via bidirectional WalkThrough!
+    gq2.player.set_pos_px(32i32, 144i32)
+    dg_test_step_n(mut gq2, 30u32, BTN_LEFT)
+    dg_test_step_n(mut gq2, 90u32, 0u32)
+    assert gq2.room.screen_id == 35u8
+}
+
+// =========================================================================
+// Test 4: Feature #21 — Push Blocks (Shutter + Under-Block Stairs + Stepladder),
+//         Dark Rooms (Candle/Book+Rod), Side-View Basements, 2-Ladder Tunnels & Rupee Bosses
+// =========================================================================
+test "dg_room_features_push_dark_basement_tunnel_rupee_boss" {
+    let g = GameState.new(33u32)
+    dg_test_start_slot(mut g, false)
+    dungeon_enter(mut g, 1u8)
+    dg_test_step_n(mut g, 24u32, 0u32)
+
+    // 1. Push Block Shutter with M4 Enemy Gate (Q1 L1 r26, block at (5,5), W=Shutter)
+    g.room.screen_id = 26u8
+    load_dungeon_room(mut g, 1u8, 26u8)
+    assert g.room.doors[2u64] == .Shutter
+    assert g.dungeon.has_push_block && g.dungeon.block_tx == 5u8 && g.dungeon.block_ty == 5u8
+    // Simulate M4 active enemy blocking push
+    g.room.active_enemies = 2u8
+    g.player.set_pos_px(80i32, 160i32) // below (5,5) at (5,6)
+    dg_test_step_n(mut g, 16u32, BTN_UP)
+    assert !g.dungeon.block_pushed && g.room.doors[2u64] == .Shutter
+    // Clear room enemies -> push succeeds in 12f and opens W shutter!
+    dungeon_on_room_enemies_cleared(mut g)
+    dg_test_step_n(mut g, 14u32, BTN_UP)
+    assert g.dungeon.block_pushed
+    assert g.dungeon.block_tx == 5u8 && g.dungeon.block_ty == 4u8
+    assert g.room.doors[2u64] == .Open
+
+    // 2. Push Block Under-Block Stairs -> Side-View Basement Item Room (Q1 L1 r18 -> Bow!)
+    g.room.screen_id = 18u8
+    load_dungeon_room(mut g, 1u8, 18u8)
+    assert g.dungeon.block_tx == 6u8 && g.dungeon.block_ty == 4u8
+    assert !g.dungeon.stairs_revealed
+    assert g.room.active_enemies > 0u8 // Live M4 Keese gate PushBlock until cleared!
+    g.player.set_pos_px(96i32, 112i32) // above (6,4) at (6,3)
+    dg_test_step_n(mut g, 12u32, BTN_DOWN)
+    assert !g.dungeon.block_pushed && !g.dungeon.stairs_revealed
+    dungeon_on_room_enemies_cleared(mut g)
+    dg_test_step_n(mut g, 12u32, BTN_DOWN) // exact 12f hold pushes (6,4) -> (6,5), reveals Stairs at (6,4)!
+    assert g.flow.mode == .Dungeon
+    assert g.dungeon.block_pushed && g.dungeon.stairs_revealed
+    assert g.room_tiles[4u64 * 16u64 + 6u64] == TileKind.Stairs.to_u8()
+    assert g.room_tiles[5u64 * 16u64 + 6u64] == TileKind.PushBlock.to_u8()
+    // Walk onto (6,4) stairs -> enters GameMode.Basement (9)
+    dg_test_step_n(mut g, 12u32, BTN_DOWN)
+    assert g.flow.mode == .Basement
+    assert g.dungeon.basement_kind == BASEMENT_KIND_ITEM && g.dungeon.basement_item == .Bow
+    assert g.player.x_px() == BASEMENT_LADDER_L_X
+    // Verify mid-air horizontal walk is blocked while on ladder (y=80 < 176)!
+    let mid_x = g.player.x_px()
+    dg_test_step_n(mut g, 10u32, BTN_RIGHT)
+    assert g.player.x_px() == mid_x
+    // Climb down to platform floor (y=176), walk right to Bow pedestal (120, 176)!
+    dg_test_step_n(mut g, 70u32, BTN_DOWN)
+    assert g.player.y_px() == BASEMENT_FLOOR_Y
+    dg_test_step_n(mut g, 55u32, BTN_RIGHT)
+    assert g.dungeon.basement_item_taken
+    assert (g.session.passives_bitmask & PASSIVE_BIT_BOW) != 0u8
+    assert (g.session.b_items_bitmask & BITEM_BIT_BOW) != 0u8
+    assert g.session.arrows == 0u8 // Edge Case #19: Bow does NOT grant Arrows!
+    assert (g.working_slot[0u64].dungeons[0u64].item_flags & DFLAG_PRIMARY_ITEM_TAKEN) != 0u16
+    assert g.working_slot[0u64].dungeons[0u64].is_room_item_taken(18u8)
+    // Wait out 45f fanfare, walk back to Left ladder, climb out cleanly to dry non-stairs tile!
+    dg_test_step_n(mut g, 46u32, 0u32)
+    dg_test_step_n(mut g, 55u32, BTN_LEFT)
+    dg_test_step_n(mut g, 80u32, BTN_UP)
+    assert g.flow.mode == .Dungeon && g.room.screen_id == 18u8
+    assert !collides_terrain(g.room_tiles.view_of(), g.player.x_px(), g.player.y_px())
+    assert g.dungeon.stairs_grace_frames > 0u8
+
+    // 3. Dark Rooms (Q1 L1 r44): telemetry[15] b26, Blue Candle, Red Candle, Rod vs Book+Rod, reset on exit
+    let tel: [u32; 16] = [0u32; 16]
+    g.room.screen_id = 44u8
+    load_dungeon_room(mut g, 1u8, 44u8)
+    let _ = g.read_telemetry(mut tel)
+    assert (tel[15u64] & 0x0400_0000u32) != 0u32 // dark_unlit == 1
+    // Rod WITHOUT Book must NOT light dark room!
+    g.session.b_items_bitmask |= BITEM_BIT_ROD
+    g.session.equipped_b = 8u8
+    dg_test_press_release(mut g, BTN_B)
+    let _ = g.read_telemetry(mut tel)
+    assert (tel[15u64] & 0x0400_0000u32) != 0u32
+    // Wait out rod timer, equip Book of Magic -> Rod lights room!
+    dg_test_step_n(mut g, 45u32, 0u32)
+    g.session.passives_bitmask |= PASSIVE_BIT_BOOK
+    dg_test_press_release(mut g, BTN_B)
+    let _ = g.read_telemetry(mut tel)
+    assert (tel[15u64] & 0x0400_0000u32) == 0u32 // lit!
+    // Wait out 10f item cooldown, reload room -> dark again, verify Blue Candle lights it too!
+    dg_test_step_n(mut g, 12u32, 0u32)
+    load_dungeon_room(mut g, 1u8, 44u8)
+    let _ = g.read_telemetry(mut tel)
+    assert (tel[15u64] & 0x0400_0000u32) != 0u32
+    g.session.b_items_bitmask |= BITEM_BIT_CANDLE
+    g.session.candle_tier = 1u8
+    g.session.equipped_b = 4u8
+    g.player.candle_used_on_screen = false
+    dg_test_press_release(mut g, BTN_B)
+    let _ = g.read_telemetry(mut tel)
+    assert (tel[15u64] & 0x0400_0000u32) == 0u32
+    assert g.player.candle_used_on_screen
+
+    // 4. Rupee Boss (10-Rupee Diamond in Q1 L1 r36 -> +10R, DFLAG_RUPEE_BOSS_DONE, spawns Compass!)
+    g.room.screen_id = 36u8
+    load_dungeon_room(mut g, 1u8, 36u8)
+    assert g.dungeon.rupee_boss_mask == DG_RUPEE_BOSS_FULL_MASK
+    assert !g.dungeon.room_pickup_spawned
+    let start_r = effective_rupees(g)
+    for k in 0u64..10u64 {
+        let rtx = RUPEE_BOSS_DIAMOND_XY[k * 2u64].to_i32()
+        let rty = RUPEE_BOSS_DIAMOND_XY[k * 2u64 + 1u64].to_i32()
+        g.player.set_pos_px(rtx * 16i32, PLAYFIELD_Y_I32 + rty * 16i32)
+        let _ = g.step_frame(0u32)
+    }
+    assert g.dungeon.rupee_boss_mask == 0u16
+    assert effective_rupees(g) == start_r + 10u8
+    assert (g.working_slot[0u64].dungeons[0u64].item_flags & DFLAG_RUPEE_BOSS_DONE) != 0u16
+    assert g.dungeon.room_pickup_spawned && g.dungeon.room_pickup_item == .Compass
+    // Pick up Compass, then re-enter r36 -> zero rupee farming!
+    g.player.set_pos_px(g.dungeon.room_pickup_tx.to_i32() * 16i32, PLAYFIELD_Y_I32 + g.dungeon.room_pickup_ty.to_i32() * 16i32)
+    let _ = g.step_frame(0u32)
+    assert g.working_slot[0u64].dungeons[0u64].compass == 1u8
+    load_dungeon_room(mut g, 1u8, 36u8)
+    assert g.dungeon.rupee_boss_mask == 0u16
+
+    // 5. 2-Ladder Bidirectional Tunnel (Q1 L4 r60 <-> r44) & One-Way Tunnel (Q2 L9 r53 -> r34)
+    dungeon_enter(mut g, 4u8)
+    dg_test_step_n(mut g, 24u32, 0u32)
+    g.room.screen_id = 60u8
+    load_dungeon_room(mut g, 4u8, 60u8)
+    assert g.dungeon.stairs_revealed // open stairs in template 9 at (11,3)
+    g.player.set_pos_px(11i32 * 16i32, PLAYFIELD_Y_I32 + 3i32 * 16i32)
+    let _ = g.step_frame(0u32)
+    assert g.flow.mode == .Basement && g.dungeon.basement_kind == BASEMENT_KIND_TUNNEL_BIDIR
+    assert g.player.x_px() == BASEMENT_LADDER_R_X // 60 > 44 -> entered Right ladder!
+    // Climb down Right ladder, walk Left to Left ladder, climb out into r44!
+    dg_test_step_n(mut g, 70u32, BTN_DOWN)
+    dg_test_step_n(mut g, 105u32, BTN_LEFT)
+    dg_test_step_n(mut g, 80u32, BTN_UP)
+    assert g.flow.mode == .Dungeon && g.room.screen_id == 44u8
+    assert !collides_terrain(g.room_tiles.view_of(), g.player.x_px(), g.player.y_px())
+
+    // One-Way Q2 Tunnel (Q2 L9 r53 -> r34)
+    let gq2 = GameState.new(44u32)
+    dg_test_start_slot(mut gq2, true)
+    gq2.session.triforce_mask = TRIFORCE_ALL_8_MASK
+    dungeon_enter(mut gq2, 9u8)
+    dg_test_step_n(mut gq2, 24u32, 0u32)
+    gq2.room.screen_id = 53u8
+    load_dungeon_room(mut gq2, 9u8, 53u8)
+    gq2.player.set_pos_px(11i32 * 16i32, PLAYFIELD_Y_I32 + 3i32 * 16i32)
+    let _ = gq2.step_frame(0u32)
+    assert gq2.flow.mode == .Basement && gq2.dungeon.basement_kind == BASEMENT_KIND_TUNNEL_ONEWAY
+    assert gq2.player.x_px() == BASEMENT_LADDER_L_X
+    dg_test_step_n(mut gq2, 70u32, BTN_DOWN)
+    dg_test_step_n(mut gq2, 105u32, BTN_RIGHT)
+    dg_test_step_n(mut gq2, 80u32, BTN_UP)
+    assert gq2.flow.mode == .Dungeon && gq2.room.screen_id == 34u8
+    assert !collides_terrain(gq2.room_tiles.view_of(), gq2.player.x_px(), gq2.player.y_px())
+
+    // 6. Fix 3 Regression: Q1 L5 r13 (only door W=Shutter -> Recorder Basement) Cleared, Uncleared & Live M3!
+    let gl5 = GameState.new(45u32)
+    dg_test_start_slot(mut gl5, false)
+    gl5.session.passives_bitmask |= PASSIVE_BIT_LADDER
+    dungeon_enter(mut gl5, 5u8)
+    dg_test_step_n(mut gl5, 24u32, 0u32)
+    // Part A: M4 Cleared room -> Basement -> Recorder -> return keeps West Shutter OPEN!
+    gl5.room.screen_id = 12u8
+    load_dungeon_room(mut gl5, 5u8, 12u8)
+    dungeon_on_room_enemies_cleared(mut gl5)
+    gl5.player.set_pos_px(240i32, 144i32)
+    dg_test_step_n(mut gl5, 2u32, BTN_RIGHT)
+    dg_test_step_n(mut gl5, 64u32, 0u32)
+    assert gl5.flow.mode == .Dungeon && gl5.room.screen_id == 13u8
+    gl5.room.active_enemies = 2u8
+    gl5.room.screen_initial_enemies = 2u8
+    dg_test_step_n(mut gl5, 24u32, 0u32)
+    assert gl5.room.doors[2u64] == .Shutter // Slammed shut!
+    dungeon_on_room_enemies_cleared(mut gl5)
+    assert gl5.room.doors[2u64] == .Open
+    // Push (11,6) Down -> reveals stairs at (11,3) -> descend Basement -> collect Recorder -> climb out!
+    gl5.player.set_pos_px(11i32 * 16i32, PLAYFIELD_Y_I32 + 5i32 * 16i32)
+    dg_test_step_n(mut gl5, 14u32, BTN_DOWN)
+    assert gl5.dungeon.stairs_revealed
+    gl5.player.set_pos_px(11i32 * 16i32, PLAYFIELD_Y_I32 + 3i32 * 16i32)
+    let _ = gl5.step_frame(0u32)
+    assert gl5.flow.mode == .Basement && gl5.dungeon.basement_item == .Recorder
+    dg_test_step_n(mut gl5, 70u32, BTN_DOWN)
+    dg_test_step_n(mut gl5, 55u32, BTN_RIGHT)
+    assert (gl5.session.b_items_bitmask & BITEM_BIT_RECORDER) != 0u8
+    dg_test_step_n(mut gl5, 46u32, 0u32)
+    dg_test_step_n(mut gl5, 55u32, BTN_LEFT)
+    dg_test_step_n(mut gl5, 80u32, BTN_UP)
+    assert gl5.flow.mode == .Dungeon && gl5.room.screen_id == 13u8
+    assert gl5.room.doors[2u64] == .Open // Cleared status preserved across Basement return!
+    assert gl5.room_tiles[5u64 * 16u64 + 1u64] == TileKind.DoorOpen.to_u8()
+    // Part B: M4 Uncleared room (screen_initial_enemies=2, active_enemies=2) keeps West Shutter CLOSED on return!
+    reset_dungeon_history(mut gl5)
+    gl5.dungeon.entry_dir = .Right
+    load_dungeon_room(mut gl5, 5u8, 13u8)
+    gl5.room.screen_initial_enemies = 2u8
+    gl5.room.active_enemies = 2u8
+    let d_l5_13 = dungeon_room_desc(1u8, 5u8, 13u8)
+    enter_dungeon_basement(mut gl5, d_l5_13)
+    exit_dungeon_basement(mut gl5, 13u8)
+    assert gl5.room.screen_id == 13u8
+    assert gl5.room.doors[2u64] == .Shutter // Still strictly CLOSED!
+    // Part C: Live M4 uncleared Gibdos keep West Shutter CLOSED on Basement return until cleared!
+    reset_dungeon_history(mut gl5)
+    gl5.dungeon.entry_dir = .Right
+    load_dungeon_room(mut gl5, 5u8, 13u8)
+    assert gl5.room.active_enemies > 0u8
+    enter_dungeon_basement(mut gl5, d_l5_13)
+    exit_dungeon_basement(mut gl5, 13u8)
+    assert gl5.room.screen_id == 13u8
+    assert gl5.room.active_enemies > 0u8
+    assert gl5.room.doors[2u64] == .Shutter
+    dungeon_on_room_enemies_cleared(mut gl5)
+    assert gl5.room.doors[2u64] == .Open
+
+    // 7. Fix 4 Regression: RupeeBoss + SmallKeyClear (Q1 L2 r28) NEVER spawns key on enemy clear or room bounce!
+    let grb = GameState.new(46u32)
+    dg_test_start_slot(mut grb, false)
+    dungeon_enter(mut grb, 2u8)
+    dg_test_step_n(mut grb, 24u32, 0u32)
+    grb.room.screen_id = 28u8
+    load_dungeon_room(mut grb, 2u8, 28u8)
+    assert grb.dungeon.rupee_boss_mask == DG_RUPEE_BOSS_FULL_MASK
+    assert !grb.dungeon.room_pickup_spawned
+    // Calling dungeon_on_room_enemies_cleared with 0/10 rupees collected must NOT spawn key!
+    dungeon_on_room_enemies_cleared(mut grb)
+    assert !grb.dungeon.room_pickup_spawned
+    // Bouncing out South to r36 and back North to r28 must NOT spawn key!
+    grb.player.set_pos_px(120i32, 192i32)
+    dg_test_step_n(mut grb, 24u32, BTN_DOWN)
+    dg_test_step_n(mut grb, 70u32, 0u32)
+    assert grb.room.screen_id == 36u8
+    grb.player.set_pos_px(120i32, 88i32)
+    dg_test_step_n(mut grb, 24u32, BTN_UP)
+    dg_test_step_n(mut grb, 70u32, 0u32)
+    assert grb.room.screen_id == 28u8
+    assert grb.dungeon.rupee_boss_mask == DG_RUPEE_BOSS_FULL_MASK
+    assert !grb.dungeon.room_pickup_spawned
+    // Collecting all 10 rupees DOES spawn the Small Key!
+    for k in 0u64..10u64 {
+        let rtx = RUPEE_BOSS_DIAMOND_XY[k * 2u64].to_i32()
+        let rty = RUPEE_BOSS_DIAMOND_XY[k * 2u64 + 1u64].to_i32()
+        grb.player.set_pos_px(rtx * 16i32, PLAYFIELD_Y_I32 + rty * 16i32)
+        let _ = grb.step_frame(0u32)
+    }
+    assert grb.dungeon.rupee_boss_mask == 0u16
+    assert grb.dungeon.room_pickup_spawned && grb.dungeon.room_pickup_item == .Key
+
+    // 8. Fix 5 Regression: Blue Candle (candle_tier=1) resets cleanly across Basement & Tunnel transitions!
+    let gbc = GameState.new(47u32)
+    dg_test_start_slot(mut gbc, true)
+    gbc.session.b_items_bitmask |= BITEM_BIT_CANDLE
+    gbc.session.candle_tier = 1u8
+    gbc.session.equipped_b = 4u8
+    // Path A: Q2 L5 dark r61 -> Blue Candle -> push -> 2-ladder tunnel -> dark r21 -> Blue Candle lights r21!
+    dungeon_enter(mut gbc, 5u8)
+    dg_test_step_n(mut gbc, 24u32, 0u32)
+    gbc.room.screen_id = 61u8
+    load_dungeon_room(mut gbc, 5u8, 61u8)
+    let _ = gbc.read_telemetry(mut tel)
+    assert (tel[15u64] & 0x0400_0000u32) != 0u32
+    dg_test_press_release(mut gbc, BTN_B)
+    let _ = gbc.read_telemetry(mut tel)
+    assert (tel[15u64] & 0x0400_0000u32) == 0u32 && gbc.player.candle_used_on_screen
+    assert gbc.room.active_enemies > 0u8 // Live M4 Blue Darknuts gate PushBlock in Q2 L5 r61!
+    dungeon_on_room_enemies_cleared(mut gbc)
+    gbc.player.set_pos_px(96i32, 112i32) // above (6,4)
+    dg_test_step_n(mut gbc, 14u32, BTN_DOWN)
+    dg_test_step_n(mut gbc, 14u32, BTN_DOWN) // enter tunnel at (6,4)
+    assert gbc.flow.mode == .Basement && gbc.dungeon.basement_kind == BASEMENT_KIND_TUNNEL_BIDIR
+    assert !gbc.player.candle_used_on_screen
+    dg_test_step_n(mut gbc, 70u32, BTN_DOWN)
+    dg_test_step_n(mut gbc, 105u32, BTN_LEFT) // 61 > 21 -> walk R->L ladder to r21
+    dg_test_step_n(mut gbc, 80u32, BTN_UP)
+    assert gbc.flow.mode == .Dungeon && gbc.room.screen_id == 21u8
+    let _ = gbc.read_telemetry(mut tel)
+    assert (tel[15u64] & 0x0400_0000u32) != 0u32 // r21 starts dark
+    assert !gbc.player.candle_used_on_screen
+    dg_test_press_release(mut gbc, BTN_B)
+    let _ = gbc.read_telemetry(mut tel)
+    assert (tel[15u64] & 0x0400_0000u32) == 0u32 // Blue Candle lit r21!
+
+    // Path B: Q2 L8 dark r25 -> Blue Candle -> Basement (MagicalKey) -> climb back into dark r25 -> lights again!
+    dungeon_enter(mut gbc, 8u8)
+    dg_test_step_n(mut gbc, 24u32, 0u32)
+    gbc.room.screen_id = 25u8
+    load_dungeon_room(mut gbc, 8u8, 25u8)
+    dg_test_press_release(mut gbc, BTN_B)
+    let _ = gbc.read_telemetry(mut tel)
+    assert (tel[15u64] & 0x0400_0000u32) == 0u32 && gbc.player.candle_used_on_screen
+    let d_q2l8_25 = dungeon_room_desc(2u8, 8u8, 25u8)
+    enter_dungeon_basement(mut gbc, d_q2l8_25)
+    exit_dungeon_basement(mut gbc, 25u8)
+    let _ = gbc.read_telemetry(mut tel)
+    assert (tel[15u64] & 0x0400_0000u32) != 0u32 && !gbc.player.candle_used_on_screen
+    dg_test_press_release(mut gbc, BTN_B)
+    let _ = gbc.read_telemetry(mut tel)
+    assert (tel[15u64] & 0x0400_0000u32) == 0u32 // Blue Candle lit r25 after Basement!
+
+    // Path C: Q2 L9 r53 -> Blue Candle -> 1-way tunnel -> dark r34 -> Blue Candle lights r34!
+    gbc.session.triforce_mask = TRIFORCE_ALL_8_MASK
+    dungeon_enter(mut gbc, 9u8)
+    dg_test_step_n(mut gbc, 24u32, 0u32)
+    gbc.room.screen_id = 53u8
+    load_dungeon_room(mut gbc, 9u8, 53u8)
+    dg_test_press_release(mut gbc, BTN_B)
+    assert gbc.player.candle_used_on_screen
+    let d_q2l9_53 = dungeon_room_desc(2u8, 9u8, 53u8)
+    enter_dungeon_basement(mut gbc, d_q2l9_53)
+    exit_dungeon_basement(mut gbc, 34u8)
+    assert gbc.room.screen_id == 34u8 && !gbc.player.candle_used_on_screen
+    let _ = gbc.read_telemetry(mut tel)
+    assert (tel[15u64] & 0x0400_0000u32) != 0u32
+    dg_test_press_release(mut gbc, BTN_B)
+    let _ = gbc.read_telemetry(mut tel)
+    assert (tel[15u64] & 0x0400_0000u32) == 0u32 // Blue Candle lit r34 after 1-way tunnel!
+}
+
+// =========================================================================
+// Test 5: Preconditions — Dual L9 8-Triforce Gate, 0-Key Lock, Bomb+4 Price,
+//         and Q2 Mugger Min-3-Heart Hard Guard
+// =========================================================================
+test "dg_l9_gate_and_keys_preconditions" {
+    // 1. Overworld L9 Gate (Q1 F-1): 7 shards refuses curtain descent; 8 shards descends into L9!
+    let g = GameState.new(55u32)
+    dg_test_start_slot(mut g, false)
+    g.room.screen_id = SCREEN_F1
+    g.session.triforce_mask = 0x007Fu16 // only 7 shards!
+    enter_cave(mut g, overworld_cave_spec(1u8, SCREEN_F1))
+    assert g.flow.mode == .Cave && g.cave.dialogue == .DungeonL9Locked && !g.cave.round_resolved
+    dg_test_step_n(mut g, 30u32, 0u32)
+    assert g.flow.mode == .Cave // NEVER enters L9 with < 8 shards!
+    exit_cave(mut g)
+
+    g.session.triforce_mask = TRIFORCE_ALL_8_MASK // all 8 shards!
+    enter_cave(mut g, overworld_cave_spec(1u8, SCREEN_F1))
+    assert is_dungeon_curtain_active(g)
+    dg_test_step_n(mut g, 24u32, 0u32)
+    assert g.flow.mode == .Dungeon && g.room.dungeon_id == 9u8 && g.room.screen_id == 59u8
+    assert g.room.doors[0u64] == .Open // L9 Gate Old Man opens North shutter!
+
+    // 2. Direct L9 Entry Room Gate enforcement with 7 shards
+    g.session.triforce_mask = 0x007Fu16
+    dungeon_enter(mut g, 9u8)
+    dg_test_step_n(mut g, 24u32, 0u32)
+    assert g.room.dungeon_id == 9u8 && g.room.screen_id == 59u8
+    assert g.room.doors[0u64] == .Shutter // blocked inside L9 entry room!
+    assert g.room.doors[1u64] == .Open    // South Overworld exit stays open!
+
+    // 3. Locked door at 0 keys & no Magical Key refuses with zero mutation
+    dungeon_enter(mut g, 1u8)
+    dg_test_step_n(mut g, 24u32, 0u32)
+    g.room.screen_id = 51u8
+    load_dungeon_room(mut g, 1u8, 51u8)
+    g.session.keys = 0u8
+    g.session.passives_bitmask = 0u8
+    g.clear_save_dirty()
+    assert !dungeon_try_unlock_door(mut g, .Up)
+    assert g.room.doors[0u64] == .Locked && !g.is_save_dirty()
+
+    // 4. Bomb+4 refuses below 100R
+    dungeon_enter(mut g, 5u8)
+    dg_test_step_n(mut g, 24u32, 0u32)
+    g.room.screen_id = 10u8
+    load_dungeon_room(mut g, 5u8, 10u8)
+    g.session.rupees = 99u8
+    g.clear_save_dirty()
+    assert !dungeon_try_buy_bomb_upgrade(mut g)
+    assert g.session.max_bombs == BOMBS_CAP_BASE && !g.is_save_dirty()
+
+    // 5. Q2 Mugger hard guard: refuses <50R AND strictly refuses -1 HC at max_hp_half == 6!
+    let gq2 = GameState.new(56u32)
+    dg_test_start_slot(mut gq2, true)
+    dungeon_enter(mut gq2, 4u8)
+    dg_test_step_n(mut gq2, 24u32, 0u32)
+    gq2.room.screen_id = 18u8
+    load_dungeon_room(mut gq2, 4u8, 18u8)
+    gq2.session.rupees = 49u8
+    gq2.player.max_hp_half = START_HP_HALF // 6 (3 full hearts)
+    gq2.player.hp_half = START_HP_HALF
+    gq2.clear_save_dirty()
+    assert !dungeon_pay_mugger(mut gq2, false) // < 50R refused!
+    assert !dungeon_pay_mugger(mut gq2, true)  // max_hp_half == 6 refused (SRAM invariant >= 6)!
+    assert gq2.player.max_hp_half == 6u8
+    assert gq2.room.doors[0u64] == .Shutter
+    assert !gq2.is_save_dirty()
+}
+
+// =========================================================================
+// Test 6: Feature #22 & All 5 M4 Hooks — Hungry Goriya, Bomb+4 (8->12->16),
+//         Q2 Muggers (Both in Q2 L7), Boss Defeat, Triforce & Zelda Rescue
+// =========================================================================
+test "dg_npcs_and_upgrades_goriya_bomb4_mugger_m4_hooks" {
+    let g = GameState.new(66u32)
+    dg_test_start_slot(mut g, false)
+
+    // 1. Hungry Goriya (Q1 L7 r27): Food reusable outside Goriya, permanently consumed in r27!
+    dungeon_enter(mut g, 7u8)
+    dg_test_step_n(mut g, 24u32, 0u32)
+    g.session.b_items_bitmask |= BITEM_BIT_FOOD | BITEM_BIT_BOMB
+    g.session.equipped_b = 6u8
+    // Non-Goriya room (r59): using Food spawns FoodBait WITHOUT consuming Food!
+    dg_test_press_release(mut g, BTN_B)
+    assert (g.session.b_items_bitmask & BITEM_BIT_FOOD) != 0u8
+    assert g.room.active_projectiles >= 1u8
+    // Enter Hungry Goriya room r27
+    g.room.screen_id = 27u8
+    load_dungeon_room(mut g, 7u8, 27u8)
+    assert g.dungeon.npc_kind == .HungryGoriya
+    assert g.room.doors[2u64] == .Shutter && g.room.doors[3u64] == .Shutter
+    g.player.use_item_timer = 0u8
+    g.clear_save_dirty()
+    dg_test_press_release(mut g, BTN_B)
+    assert (g.session.b_items_bitmask & BITEM_BIT_FOOD) == 0u8 // Permanently consumed!
+    assert g.session.equipped_b == 2u8 // Safely re-equipped Bomb!
+    assert g.room.doors[2u64] == .Open && g.room.doors[3u64] == .Open
+    assert (g.working_slot[0u64].dungeons[6u64].item_flags & DFLAG_GORIYA_FED) != 0u16
+    assert !g.is_save_dirty()
+
+    // 2. Bomb+4 Upgrades: Q1 L5 r10 (8 -> 12) + Q1 L7 r01 (12 -> 16) + cap strictly 16!
+    dungeon_enter(mut g, 5u8)
+    dg_test_step_n(mut g, 24u32, 0u32)
+    g.room.screen_id = 10u8
+    load_dungeon_room(mut g, 5u8, 10u8)
+    g.session.rupees = 250u8
+    g.session.bombs = 1u8
+    assert dungeon_try_buy_bomb_upgrade(mut g)
+    assert g.session.max_bombs == 12u8 && g.session.bombs == 12u8
+    assert effective_rupees(g) == 150u8
+    assert (g.working_slot[0u64].dungeons[4u64].item_flags & DFLAG_BOMB_UPGRADE_TAKEN) != 0u16
+    flush_rupee_tick(mut g)
+
+    dungeon_enter(mut g, 7u8)
+    dg_test_step_n(mut g, 24u32, 0u32)
+    g.room.screen_id = 1u8
+    load_dungeon_room(mut g, 7u8, 1u8)
+    assert dungeon_try_buy_bomb_upgrade(mut g)
+    assert g.session.max_bombs == 16u8 && g.session.bombs == 16u8
+    assert effective_rupees(g) == 50u8
+    assert (g.working_slot[0u64].dungeons[6u64].item_flags & DFLAG_BOMB_UPGRADE_TAKEN) != 0u16
+    flush_rupee_tick(mut g)
+
+    // 3. Q2 Muggers (Q2 L7 has TWO independent Muggers: r17 aux=0 & r38 aux=1!)
+    let gq2 = GameState.new(67u32)
+    dg_test_start_slot(mut gq2, true)
+    dungeon_enter(mut gq2, 7u8)
+    dg_test_step_n(mut gq2, 24u32, 0u32)
+    gq2.player.max_hp_half = 8u8
+    gq2.player.hp_half = 8u8
+    gq2.session.rupees = 60u8
+    // Mugger #1 (r17): pay -1 Heart Container (8 -> 6)!
+    gq2.room.screen_id = 17u8
+    load_dungeon_room(mut gq2, 7u8, 17u8)
+    assert gq2.room.doors[0u64] == .Shutter
+    assert dungeon_pay_mugger(mut gq2, true)
+    assert gq2.player.max_hp_half == 6u8 && gq2.player.hp_half == 6u8
+    assert gq2.room.doors[0u64] == .Open
+    assert (gq2.working_slot[0u64].dungeons[6u64].item_flags & DFLAG_MUGGER0_PAID) != 0u16
+    // Mugger #2 (r38): STILL unpaid, refuses -1 HC at 6, accepts 50R!
+    gq2.room.screen_id = 38u8
+    load_dungeon_room(mut gq2, 7u8, 38u8)
+    assert gq2.room.doors[1u64] == .Shutter
+    assert !dungeon_pay_mugger(mut gq2, true)
+    assert dungeon_pay_mugger(mut gq2, false)
+    assert effective_rupees(gq2) == 10u8
+    assert gq2.room.doors[1u64] == .Open
+    assert (gq2.working_slot[0u64].dungeons[6u64].item_flags & DFLAG_MUGGER1_PAID) != 0u16
+
+    // 4. M4 Boss Defeat -> HC + Triforce Room -> Triforce Shard -> Heal + Cure Curse + Warp Out!
+    dungeon_enter(mut g, 1u8)
+    dg_test_step_n(mut g, 24u32, 0u32)
+    g.room.screen_id = 29u8 // Q1 L1 Boss Aquamentus
+    load_dungeon_room(mut g, 1u8, 29u8)
+    assert g.room.doors[3u64] == .Shutter
+    dungeon_on_boss_defeated(mut g)
+    assert g.working_slot[0u64].dungeons[0u64].boss_defeated == 1u8
+    assert g.room.doors[3u64] == .Open
+    assert g.dungeon.room_pickup_spawned && g.dungeon.room_pickup_item == .HeartContainer
+    // Pick up Boss Heart Container
+    g.player.set_pos_px(g.dungeon.room_pickup_tx.to_i32() * 16i32, PLAYFIELD_Y_I32 + g.dungeon.room_pickup_ty.to_i32() * 16i32)
+    let _ = g.step_frame(0u32)
+    assert g.player.max_hp_half == 8u8
+    assert (g.working_slot[0u64].dungeons[0u64].item_flags & DFLAG_BOSS_HC_TAKEN) != 0u16
+    // Enter Triforce Room r30 while damaged & Red-Bubble-cursed -> Touch Triforce Shard!
+    g.room.screen_id = 30u8
+    load_dungeon_room(mut g, 1u8, 30u8)
+    g.player.hp_half = 2u8
+    g.player.sword_cursed_perm = true
+    g.player.set_pos_px(g.dungeon.room_pickup_tx.to_i32() * 16i32, PLAYFIELD_Y_I32 + g.dungeon.room_pickup_ty.to_i32() * 16i32)
+    let _ = g.step_frame(0u32)
+    assert (g.session.triforce_mask & 0x0001u16) != 0u16
+    assert g.working_slot[0u64].dungeons[0u64].triforce_taken == 1u8
+    assert g.player.hp_half == g.player.max_hp_half
+    assert !g.player.sword_cursed_perm
+    assert g.dungeon.triforce_fanfare_timer > 0u8
+    dg_test_step_n(mut g, 62u32, 0u32) // Fanfare ends -> warps cleanly to Overworld H-4!
+    assert g.flow.mode == .Overworld && g.room.screen_id == SCREEN_H4 && g.room.dungeon_id == 0u8
+
+    // 5. L9 Ganon Boss Defeat -> Triforce of Power -> Zelda Room -> Trigger Ending!
+    g.session.triforce_mask = TRIFORCE_ALL_8_MASK
+    dungeon_enter(mut g, 9u8)
+    dg_test_step_n(mut g, 24u32, 0u32)
+    g.room.screen_id = 11u8 // Q1 L9 Ganon
+    load_dungeon_room(mut g, 9u8, 11u8)
+    assert g.room.doors[0u64] == .Shutter
+    dungeon_on_boss_defeated(mut g)
+    assert g.room.doors[0u64] == .Shutter // Still closed until Triforce of Power is picked up!
+    assert g.dungeon.room_pickup_spawned && g.dungeon.room_pickup_item == .TriforcePower
+    g.player.set_pos_px(g.dungeon.room_pickup_tx.to_i32() * 16i32, PLAYFIELD_Y_I32 + g.dungeon.room_pickup_ty.to_i32() * 16i32)
+    let _ = g.step_frame(0u32)
+    assert (g.session.triforce_mask & TRIFORCE_POWER_BIT) != 0u16
+    assert g.room.doors[0u64] == .Open // North shutter to Zelda Room r03 opens!
+    g.room.screen_id = 3u8
+    load_dungeon_room(mut g, 9u8, 3u8)
+    assert g.dungeon.npc_kind == .PrincessZelda
+    g.player.set_pos_px(120i32, 128i32)
+    let _ = g.step_frame(0u32)
+    assert g.flow.mode == .Ending
+    assert (g.session.triforce_mask & TRIFORCE_ZELDA_RESCUED_BIT) != 0u16
+}
+
+// =========================================================================
+// Test 7: Postcondition — Atomic 2048 B SRAM Persistence & RETRY Rollback
+// =========================================================================
+test "dg_sram_atomic_persistence_and_retry_rollback" {
+    let g = GameState.new(77u32)
+    dg_test_start_slot(mut g, false)
+
+    // Perform durable dungeon mutations across Q1 L1 & L5
+    dungeon_enter(mut g, 1u8)
+    dg_test_step_n(mut g, 24u32, 0u32)
+    g.room.screen_id = 51u8
+    load_dungeon_room(mut g, 1u8, 51u8)
+    g.session.keys = 2u8
+    g.clear_save_dirty()
+    assert dungeon_try_unlock_door(mut g, .Up) // L1 r51 <-> r43
+    assert !g.is_save_dirty()
+
+    g.room.screen_id = 43u8
+    load_dungeon_room(mut g, 1u8, 43u8)
+    g.clear_save_dirty()
+    assert dungeon_try_bomb_wall(mut g, 14u8, 5u8) // L1 r43 <-> r44
+    assert !g.is_save_dirty()
+
+    g.room.screen_id = 35u8 // Map
+    load_dungeon_room(mut g, 1u8, 35u8)
+    g.clear_save_dirty()
+    g.player.set_pos_px(g.dungeon.room_pickup_tx.to_i32() * 16i32, PLAYFIELD_Y_I32 + g.dungeon.room_pickup_ty.to_i32() * 16i32)
+    let _ = g.step_frame(0u32)
+    assert !g.is_save_dirty() && g.working_slot[0u64].dungeons[0u64].map == 1u8
+
+    // L5 Bomb+4 upgrade (100R -> max_bombs=12)
+    dungeon_enter(mut g, 5u8)
+    dg_test_step_n(mut g, 24u32, 0u32)
+    g.room.screen_id = 10u8
+    load_dungeon_room(mut g, 5u8, 10u8)
+    g.session.rupees = 140u8
+    g.clear_save_dirty()
+    assert dungeon_try_buy_bomb_upgrade(mut g)
+    assert !g.is_save_dirty()
+    // Explicit Quick-Save commits effective_rupees (40), max_bombs (12), doors, map & upgrade atomically!
+    dg_test_press_release(mut g, BTN_QUICKSAVE)
+    assert g.is_save_dirty()
+
+    let sram = Vec.filled<u8>(SAVE_RAM_BYTES_U64, 0u8)
+    assert g.export_save(mut sram.view_of_mut()) == SAVE_RAM_BYTES
+
+    // Load into brand-new GameState and assert 100% atomic persistence!
+    let g2 = GameState.new(78u32)
+    assert g2.load_save(sram.view_of()) == 1u32
+    load_slot_into_gameplay(mut g2, 0u8)
+    assert g2.session.rupees == 40u8
+    assert g2.session.max_bombs == 12u8 && g2.session.bombs == 12u8
+    assert g2.session.keys == 1u8
+    assert g2.save.slots[0u64].dungeons[0u64].map == 1u8
+    assert g2.save.slots[0u64].dungeons[0u64].is_door_opened(51u8, .Up)
+    assert g2.save.slots[0u64].dungeons[0u64].is_door_opened(43u8, .Down)
+    assert g2.save.slots[0u64].dungeons[0u64].is_door_opened(43u8, .Right)
+    assert g2.save.slots[0u64].dungeons[0u64].is_door_opened(44u8, .Left)
+    assert (g2.save.slots[0u64].dungeons[4u64].item_flags & DFLAG_BOMB_UPGRADE_TAKEN) != 0u16
+
+    // Verify transient non-durable mutations NEVER set dirty & roll back cleanly on RETRY (0-byte SRAM diff!)
+    let sram_before = Vec.filled<u8>(SAVE_RAM_BYTES_U64, 0u8)
+    let sram_after = Vec.filled<u8>(SAVE_RAM_BYTES_U64, 0u8)
+    let gr = GameState.new(79u32)
+    dg_test_start_slot(mut gr, false)
+    assert gr.export_save(mut sram_before.view_of_mut()) == SAVE_RAM_BYTES
+
+    // Enter L1 (r59), scroll West to r58 (pick up nothing), light dark r44, tweak uncommitted rupees
+    dungeon_enter(mut gr, 1u8)
+    dg_test_step_n(mut gr, 24u32, 0u32)
+    gr.player.set_pos_px(32i32, 144i32)
+    dg_test_step_n(mut gr, 30u32, BTN_LEFT)
+    dg_test_step_n(mut gr, 90u32, 0u32)
+    assert gr.room.screen_id == 58u8
+    assert is_dungeon_room_visited(gr, 1u8, 59u8)
+    assert is_dungeon_room_visited(gr, 1u8, 58u8)
+    assert !gr.save.slots[0u64].dungeons[0u64].is_room_visited(59u8)
+    assert !gr.save.slots[0u64].dungeons[0u64].is_room_visited(58u8)
+    assert !gr.is_save_dirty()
+    gr.session.rupees = 200u8 // uncommitted session delta
+
+    // Die -> 100f Dying -> GameOverMenu -> select RETRY -> 0 of 2048 SRAM bytes differ!
+    assert apply_player_damage(mut gr, 6u8, .Down, 4u8)
+    dg_test_step_n(mut gr, 100u32, 0u32)
+    assert gr.flow.mode == .GameOverMenu
+    gr.flow.game_over_cursor = 2u8 // RETRY
+    dg_test_press_release(mut gr, BTN_A)
+    assert gr.flow.mode == .FileSelect
+    assert !gr.is_save_dirty()
+    assert !is_dungeon_room_visited(gr, 1u8, 59u8)
+    assert !is_dungeon_room_visited(gr, 1u8, 58u8)
+    assert gr.save.slots[0u64].rupees == 0u8
+    assert gr.export_save(mut sram_after.view_of_mut()) == SAVE_RAM_BYTES
+    for bi in 0u64..SAVE_RAM_BYTES_U64 {
+        assert sram_after[bi] == sram_before[bi]
+    }
+
+    // Verify SAVE / QUICKSAVE DOES persist visited rooms into 2048 B SRAM across reload!
+    load_slot_into_gameplay(mut gr, 0u8)
+    dungeon_enter(mut gr, 1u8)
+    dg_test_step_n(mut gr, 24u32, 0u32)
+    gr.player.set_pos_px(32i32, 144i32)
+    dg_test_step_n(mut gr, 30u32, BTN_LEFT)
+    dg_test_step_n(mut gr, 90u32, 0u32)
+    assert gr.room.screen_id == 58u8
+    gr.flow.mode = .GameOverMenu
+    gr.flow.game_over_cursor = 1u8 // SAVE
+    dg_test_press_release(mut gr, BTN_A)
+    assert gr.flow.mode == .FileSelect
+    assert gr.is_save_dirty()
+    assert gr.save.slots[0u64].dungeons[0u64].is_room_visited(59u8)
+    assert gr.save.slots[0u64].dungeons[0u64].is_room_visited(58u8)
+    assert gr.export_save(mut sram_after.view_of_mut()) == SAVE_RAM_BYTES
+    let gr2 = GameState.new(80u32)
+    assert gr2.load_save(sram_after.view_of()) == 1u32
+    load_slot_into_gameplay(mut gr2, 0u8)
+    assert is_dungeon_room_visited(gr2, 1u8, 59u8)
+    assert is_dungeon_room_visited(gr2, 1u8, 58u8)
+
+    // Verify g2 transient lighting + RETRY rollback preserves previously saved 40 rupees
+    dungeon_enter(mut g2, 1u8)
+    dg_test_step_n(mut g2, 24u32, 0u32)
+    g2.clear_save_dirty()
+    g2.room.screen_id = 44u8
+    load_dungeon_room(mut g2, 1u8, 44u8)
+    assert dungeon_light_room(mut g2)
+    g2.session.rupees = 200u8
+    assert !g2.is_save_dirty()
+    g2.flow.mode = .GameOverMenu
+    g2.flow.game_over_cursor = 2u8 // RETRY
+    dg_test_press_release(mut g2, BTN_A)
+    assert g2.flow.mode == .FileSelect
+    assert !g2.is_save_dirty()
+    assert g2.save.slots[0u64].rupees == 40u8
+}
+
+// =========================================================================
+// Test 8: Invariant — 2C02 Palette Purity, Walk-Through/Bombable Zero-Tell
+//         Visual Parity, L9 DeathMountain Track, Basement & HUD Minimap
+// =========================================================================
+test "dg_render_2c02_and_minimap_visual_parity" {
+    let g = GameState.new(88u32)
+    dg_test_start_slot(mut g, false)
+    let fb1 = Vec.filled<u8>(FRAMEBUFFER_BYTES_U64, 0u8)
+    let fb2 = Vec.filled<u8>(FRAMEBUFFER_BYTES_U64, 0u8)
+
+    // 1. Render all 9 Q1 dungeon palettes (including L9 DeathMountainBlack & TrackId.DeathMountain!)
+    for lv in 1u8..=9u8 {
+        dungeon_enter(mut g, lv)
+        dg_test_step_n(mut g, 24u32, 0u32)
+        if lv == 9u8 {
+            assert g.audio.track_id == .DeathMountain
+        } else {
+            assert g.audio.track_id == .Underworld
+        }
+        assert g.render_rgba(mut fb1.view_of_mut()) == FRAMEBUFFER_BYTES
+        dg_test_assert_fb_2c02(fb1.view_of())
+    }
+
+    // 2. HUD Minimap Map & Compass visual delta verification in Q1 L1
+    dungeon_enter(mut g, 1u8)
+    dg_test_step_n(mut g, 24u32, 0u32)
+    g.frame_count = 0u64
+    assert g.render_rgba(mut fb1.view_of_mut()) == FRAMEBUFFER_BYTES
+    g.working_slot[0u64].dungeons[0u64].map = 1u8
+    assert g.render_rgba(mut fb2.view_of_mut()) == FRAMEBUFFER_BYTES
+    let map_diff: u64 = 0u64
+    for y in 20u64..52u64 {
+        for x in 16u64..80u64 {
+            let off = (y * 256u64 + x) * 4u64
+            if fb1[off] != fb2[off] || fb1[off + 1u64] != fb2[off + 1u64] || fb1[off + 2u64] != fb2[off + 2u64] {
+                map_diff += 1u64
+            }
+        }
+    }
+    assert map_diff > 100u64 // Map revealed RoyalBlue unvisited rooms on HUD minimap!
+
+    g.working_slot[0u64].dungeons[0u64].compass = 1u8
+    assert g.render_rgba(mut fb1.view_of_mut()) == FRAMEBUFFER_BYTES
+    let comp_diff: u64 = 0u64
+    for y in 20u64..52u64 {
+        for x in 16u64..80u64 {
+            let off = (y * 256u64 + x) * 4u64
+            if fb1[off] != fb2[off] || fb1[off + 1u64] != fb2[off + 1u64] || fb1[off + 2u64] != fb2[off + 2u64] {
+                comp_diff += 1u64
+            }
+        }
+    }
+    assert comp_diff >= 8u64 // Compass blinking Crimson objective dot appeared!
+
+    // 3. Edge Case #23 Zero-Tell Visual Parity: DoorWalkThrough & BombableWall == Wall byte-for-byte!
+    let gq2 = GameState.new(89u32)
+    dg_test_start_slot(mut gq2, true)
+    dungeon_enter(mut gq2, 2u8)
+    dg_test_step_n(mut gq2, 24u32, 0u32)
+    gq2.room.screen_id = 34u8 // E (14..15, 5) is DoorWalkThrough; W (0..1, 5) is SolidWall!
+    load_dungeon_room(mut gq2, 2u8, 34u8)
+    gq2.player.set_pos_px(120i32, 144i32) // Clear of both side walls
+    assert gq2.render_rgba(mut fb1.view_of_mut()) == FRAMEBUFFER_BYTES
+    dg_test_assert_fb_2c02(fb1.view_of())
+    // Compare metatile (14, 5) [DoorWalkThrough] against metatile (1, 5) [Wall] pixel-for-pixel!
+    for dy in 0u64..16u64 {
+        for dx in 0u64..16u64 {
+            let y = 64u64 + 5u64 * 16u64 + dy
+            let off_wt = (y * 256u64 + 14u64 * 16u64 + dx) * 4u64
+            let off_wl = (y * 256u64 + 1u64 * 16u64 + dx) * 4u64
+            assert fb1[off_wt] == fb1[off_wl]
+            assert fb1[off_wt + 1u64] == fb1[off_wl + 1u64]
+            assert fb1[off_wt + 2u64] == fb1[off_wl + 2u64]
+        }
+    }
+
+    // Also verify BombableWall in Q1 L1 r43 (14, 5) == Wall (14, 4) pixel-for-pixel!
+    g.room.screen_id = 43u8
+    load_dungeon_room(mut g, 1u8, 43u8)
+    g.player.set_pos_px(120i32, 144i32)
+    assert g.render_rgba(mut fb1.view_of_mut()) == FRAMEBUFFER_BYTES
+    for dy in 0u64..16u64 {
+        for dx in 0u64..16u64 {
+            let off_bw = ((64u64 + 5u64 * 16u64 + dy) * 256u64 + 14u64 * 16u64 + dx) * 4u64
+            let off_wl = ((64u64 + 4u64 * 16u64 + dy) * 256u64 + 14u64 * 16u64 + dx) * 4u64
+            assert fb1[off_bw] == fb1[off_wl]
+            assert fb1[off_bw + 1u64] == fb1[off_wl + 1u64]
+            assert fb1[off_bw + 2u64] == fb1[off_wl + 2u64]
+        }
+    }
+
+    // 4. Render Dark Room (unlit vs lit), Basement, Hint NPC (with Blue Ring SP0 swap) & Dungeon Subscreen
+    g.room.screen_id = 44u8
+    load_dungeon_room(mut g, 1u8, 44u8)
+    assert g.render_rgba(mut fb1.view_of_mut()) == FRAMEBUFFER_BYTES
+    dg_test_assert_fb_2c02(fb1.view_of())
+    assert dungeon_light_room(mut g)
+    assert g.render_rgba(mut fb2.view_of_mut()) == FRAMEBUFFER_BYTES
+    dg_test_assert_fb_2c02(fb2.view_of())
+
+    g.session.ring = RING_BLUE
+    g.room.screen_id = 42u8 // Hint Old Man #1
+    load_dungeon_room(mut g, 1u8, 42u8)
+    assert g.render_rgba(mut fb1.view_of_mut()) == FRAMEBUFFER_BYTES
+    dg_test_assert_fb_2c02(fb1.view_of())
+
+    // Basement render
+    let d18 = dungeon_room_desc(1u8, 1u8, 18u8)
+    g.room.screen_id = 18u8
+    enter_dungeon_basement(mut g, d18)
+    assert g.render_rgba(mut fb1.view_of_mut()) == FRAMEBUFFER_BYTES
+    dg_test_assert_fb_2c02(fb1.view_of())
+}
+
+// =========================================================================
+// Test 9: Invariant — Strict Zero Per-Frame Heap Allocation Proof (@budget)
+// =========================================================================
+@budget(max_heap_allocs: 0)
+priv fn dg_run_hot_loop_zero_alloc(
+    mut g: GameState,
+    mut fb: [u8],
+    mut pcm: [f32],
+    mut tel: [u32],
+    mut sram: [u8],
+    mut scratch_tiles: [u8],
+) -> u32 {
+    let ran: u32 = 0u32
+    // Query & materialize across all 18 dungeons zero-alloc
+    for q in 1u8..=2u8 {
+        for lv in 1u8..=9u8 {
+            let meta = dungeon_meta(q, lv)
+            let desc = dungeon_room_desc(q, lv, meta.entry_room)
+            materialize_dungeon_tiles(desc, desc.doors, DungeonTileConfig {}, mut scratch_tiles)
+        }
+    }
+    // Step 120 live Dungeon frames with movement, sword slash, render, audio, telemetry & SRAM export
+    for f in 0u32..120u32 {
+        let btn: u32 = match f & 7u32 {
+            0u32 => BTN_LEFT
+            1u32 => BTN_RIGHT
+            2u32 => BTN_A
+            3u32 => BTN_UP
+            4u32 => BTN_DOWN
+            _ => 0u32
+        }
+        let _ = g.step_frame(btn)
+        let _ = g.render_rgba(mut fb)
+        let _ = g.drain_audio(mut pcm)
+        let _ = g.read_telemetry(mut tel)
+        if (f % 30u32) == 0u32 {
+            let _ = g.export_save(mut sram)
+        }
+        ran += 1u32
+    }
+    ran
+}
+
+test "dg_hot_loop_zero_heap_allocations_budget" {
+    let g = GameState.new(99u32)
+    dg_test_start_slot(mut g, false)
+    g.session.sword = SWORD_WOODEN
+    dungeon_enter(mut g, 1u8)
+    dg_test_step_n(mut g, 24u32, 0u32)
+
+    let fb = Vec.filled<u8>(FRAMEBUFFER_BYTES_U64, 0u8)
+    let pcm = Vec.filled<f32>(AUDIO_SAMPLES_PER_FRAME_U64, 0.0f32)
+    let tel: [u32; 16] = [0u32; 16]
+    let sram = Vec.filled<u8>(SAVE_RAM_BYTES_U64, 0u8)
+    let scratch_tiles = Vec.filled<u8>(ROOM_TILE_COUNT, 0u8)
+    let drain_tmp = Vec.filled<f32>(AUDIO_RING_CAPACITY_U64, 0.0f32)
+    let _ = g.drain_audio(mut drain_tmp.view_of_mut())
+
+    let before = std.perf.heap_allocs()
+    let ran = dg_run_hot_loop_zero_alloc(
+        mut g,
+        mut fb.view_of_mut(),
+        mut pcm.view_of_mut(),
+        mut tel,
+        mut sram.view_of_mut(),
+        mut scratch_tiles.view_of_mut(),
+    )
+    let after = std.perf.heap_allocs()
+    assert ran == 120u32
+    assert after == before
+
+    // Also prove dungeon_sync_enemy_shutters slam path is strictly zero-alloc!
+    let gs = GameState.new(100u32)
+    dg_test_start_slot(mut gs, true)
+    dungeon_enter(mut gs, 5u8)
+    dg_test_step_n(mut gs, 24u32, 0u32)
+    gs.session_dungeon_visited[4u64] |= 1u64 << 58u64
+    gs.room.screen_id = 57u8
+    load_dungeon_room(mut gs, 5u8, 57u8)
+    assert gs.room.active_enemies > 0u8 // Live M4 Blue Darknuts already slammed r57.E closed!
+    assert gs.room.doors[3u64] == .Shutter
+    // Reset door to .Open and prove dungeon_sync_enemy_shutters slams it back to .Shutter with 0 heap allocs!
+    gs.room.doors[3u64] = .Open
+    let b_sync = std.perf.heap_allocs()
+    dg_run_sync_enemy_shutters_zero_alloc(mut gs)
+    let a_sync = std.perf.heap_allocs()
+    assert a_sync == b_sync
+    assert gs.room.doors[3u64] == .Shutter
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dg_run_sync_enemy_shutters_zero_alloc(mut g: GameState) {
+    dungeon_sync_enemy_shutters(mut g)
+}
+
+// =========================================================================
+// Test 10: Liveness — 14f Entrance Curtain -> Dungeon -> Exit, Dungeon
+//          CONTINUE Return-Coord Preservation & Hint Old Man Torch Retaliation
+// =========================================================================
+test "dg_entry_exit_continue_and_retaliation_liveness" {
+    // 1. Live Overworld H-4 -> 14f Curtain + 8f Step-In (22 <= 24f!) -> Dungeon L1 -> South Exit dry H-4!
+    let g = GameState.new(101u32)
+    dg_test_start_slot(mut g, false)
+    g.room.screen_id = SCREEN_H4
+    load_room_layout(mut g, 0u8, SCREEN_H4)
+    g.player.set_pos_px(112i32, 112i32) // (7, 3) just below L1 entrance (7, 2)
+    dg_test_step_n(mut g, 14u32, BTN_UP)
+    assert g.flow.mode == .Cave && is_dungeon_curtain_active(g)
+    // Verify 24f neutral settle transitions smoothly into Q1 L1 r59 at (120, 192) with autowalk_fp == 0!
+    dg_test_step_n(mut g, 24u32, 0u32)
+    assert g.flow.mode == .Dungeon && g.room.dungeon_id == 1u8 && g.room.screen_id == 59u8
+    assert g.player.autowalk_fp == 0i32
+    assert g.player.x_px() == 120i32 && g.player.y_px() == 192i32
+    // Walk South out of L1 -> exact dry H-4!
+    dg_test_step_n(mut g, 36u32, BTN_DOWN)
+    assert g.flow.mode == .Overworld && g.room.screen_id == SCREEN_H4 && g.room.dungeon_id == 0u8
+    assert !collides_terrain(g.room_tiles.view_of(), g.player.x_px(), g.player.y_px())
+
+    // 2. Dungeon CONTINUE preserves exact Overworld return coordinates (Q1 L4 on F-5, NOT H-8!)
+    g.room.screen_id = SCREEN_F5
+    load_room_layout(mut g, 0u8, SCREEN_F5)
+    enter_cave(mut g, overworld_cave_spec(1u8, SCREEN_F5))
+    dg_test_step_n(mut g, 24u32, 0u32)
+    assert g.flow.mode == .Dungeon && g.room.dungeon_id == 4u8 && g.room.screen_id == 59u8
+    assert g.dungeon.return_screen_id == SCREEN_F5
+    // Move to inner room r60, die, 100f Dying -> GameOverMenu -> CONTINUE
+    g.room.screen_id = 60u8
+    load_dungeon_room(mut g, 4u8, 60u8)
+    assert apply_player_damage(mut g, 6u8, .Down, 4u8)
+    assert g.flow.mode == .Dying
+    dg_test_step_n(mut g, 100u32, 0u32)
+    assert g.flow.mode == .GameOverMenu
+    dg_test_press_release(mut g, BTN_A) // CONTINUE
+    assert g.flow.mode == .Dungeon && g.room.dungeon_id == 4u8 && g.room.screen_id == 59u8
+    assert g.player.hp_half == RESPAWN_HP_HALF
+    assert g.dungeon.return_screen_id == SCREEN_F5 // Preserved across CONTINUE!
+    // Walk South out of L4 -> MUST land dry on F-5 (69), NOT H-8 (119)!
+    dg_test_step_n(mut g, 36u32, BTN_DOWN)
+    assert g.flow.mode == .Overworld && g.room.screen_id == SCREEN_F5 && g.room.dungeon_id == 0u8
+    assert !collides_terrain(g.room_tiles.view_of(), g.player.x_px(), g.player.y_px())
+
+    // 3. Hint Old Man Slashing Retaliation (Edge Case #16): Aimed Torch Fireballs damage Link & reset on exit!
+    g.session.sword = SWORD_WOODEN
+    g.player.hp_half = 6u8
+    dungeon_enter(mut g, 1u8)
+    dg_test_step_n(mut g, 24u32, 0u32)
+    g.room.screen_id = 42u8 // Hint Old Man #1
+    load_dungeon_room(mut g, 1u8, 42u8)
+    assert g.dungeon.npc_kind == .HintOldMan && !g.dungeon.old_man_retaliating
+    g.player.set_pos_px(120i32, 144i32)
+    g.player.dir = .Up
+    dg_test_press_release(mut g, BTN_A) // Slash Old Man!
+    assert g.dungeon.old_man_retaliating
+    assert g.dungeon.npc_kind == .HintOldMan // Old Man is invincible!
+    // Step up to 90 frames -> flanking torches fire aimed BossFireballUnblockable and hit Link!
+    let hp_before = g.player.hp_half
+    dg_test_step_n(mut g, 90u32, 0u32)
+    assert g.player.hp_half < hp_before
+    // Leaving room resets retaliation cleanly!
+    g.player.set_pos_px(240i32, 144i32)
+    dg_test_step_n(mut g, 2u32, BTN_RIGHT)
+    dg_test_step_n(mut g, 90u32, 0u32)
+    assert g.room.screen_id == 43u8 && !g.dungeon.old_man_retaliating
+}
+
+// =========================================================================
+// Test 11: Exhaustive 18-Dungeon Live-M3 (room, entry_side, bank) Zero-Trap
+//          State-Space Proof Calling Real load_dungeon_room & Autowalk!
+// =========================================================================
+
+priv fn dg_live_m3_eval_doors(
+    mut g: GameState,
+    level: u8,
+    room_id: u8,
+    entry_side: u8,
+    vis_mask: u64,
+    item_flags: u16,
+    has_bombs: bool,
+    has_mag_key: bool,
+) -> u8 {
+    // Returns 4-bit passability mask (b0=U, b1=D, b2=L, b3=R) from REAL load_dungeon_room + autowalk!
+    let di = (level - 1u8).to_u64()
+    g.flow.mode = .Dungeon
+    g.room.dungeon_id = level
+    g.room.screen_id = room_id
+    g.working_slot[0u64].dungeons[di].item_flags = item_flags
+    g.working_slot[0u64].dungeons[di].boss_defeated = 0u8
+    g.working_slot[0u64].dungeons[di].rooms_visited = [0u8; 8]
+    g.session_dungeon_visited[di] = vis_mask
+    g.session.triforce_mask = TRIFORCE_ALL_8_MASK
+
+    if entry_side < 4u8 {
+        let es_dir: Direction = match Direction.from_u8(entry_side) {
+            .Some(d) => d
+            .None => .Up
+        }
+        g.dungeon.entry_dir = es_dir.opposite()
+        g.dungeon.entry_door_held_open = true
+    } else {
+        g.dungeon.entry_dir = .Up
+        g.dungeon.entry_door_held_open = false
+    }
+
+    load_dungeon_room(mut g, level, room_id)
+    if entry_side < 4u8 {
+        dungeon_on_autowalk_complete(mut g)
+    }
+    // In live M4, clearing enemies in a PushBlock room allows pushing the block to open its shutter
+    if g.dungeon.shutter_cond == SHUTTER_COND_PUSH_BLOCK {
+        if g.room.active_enemies > 0u8 {
+            dungeon_on_room_enemies_cleared(mut g)
+        }
+        dungeon_open_room_shutters(mut g)
+    }
+    // Restore visited mask so evaluation itself never mutates caller's monotonic visited set
+    g.session_dungeon_visited[di] = vis_mask
+
+    let meta = dungeon_meta(g.session.quest, level)
+    let cur_desc = dungeon_room_desc(g.session.quest, level, room_id)
+    let pass_mask: u8 = 0u8
+    for dir_i in 0u8..4u8 {
+        if room_id == meta.entry_room && dir_i == 1u8 {
+            continue // South Overworld exit
+        }
+        let dk = g.room.doors[dir_i.to_u64()]
+        let ok = match dk {
+            .Open | .WalkThrough => true
+            .Locked => has_mag_key
+            .Bombable => has_bombs
+            .SolidWall => false
+            .Shutter => {
+                // In live M4, clearing live enemies in a return-side SHUTTER_COND_CLEAR_ENEMIES room
+                // opens its return shutter back to a visited deg>=2 PushBlockShutter (while keeping
+                // ALL forward/unvisited/1-door combat rooms & Boss->Triforce strictly CLOSED!).
+                if g.dungeon.shutter_cond == SHUTTER_COND_CLEAR_ENEMIES && g.room.active_enemies > 0u8 {
+                    let dir_opt = Direction.from_u8(dir_i)
+                    match dir_opt {
+                        .Some(d) => match dungeon_neighbor_room(room_id, d) {
+                            .Some(nbr) => {
+                                let nd = dungeon_room_desc(g.session.quest, level, nbr)
+                                let nbr_pb = (nd.special is .PushBlockShutter)
+                                    || ((nd.special is .DarkPushBlock) && (nd.flags & DROOM_FLAG_STAIR_BY_PUSH) == 0u8)
+                                if nbr_pb && (vis_mask & (1u64 << nbr.to_u64())) != 0u64 {
+                                    let deg: u8 = 0u8
+                                    for k in 0u8..4u8 {
+                                        if !(nd.doors[k.to_u64()] is .SolidWall) { deg += 1u8 }
+                                    }
+                                    deg >= 2u8
+                                } else {
+                                    false
+                                }
+                            }
+                            .None => false
+                        }
+                        .None => false
+                    }
+                } else {
+                    let _ = cur_desc
+                    false
+                }
+            }
+        }
+        if ok {
+            pass_mask |= 1u8 << dir_i
+        }
+    }
+    pass_mask
+}
+
+priv fn dg_verify_live_m3_state_space(
+    quest: u8,
+    level: u8,
+    has_bombs: bool,
+    start_ladder: bool,
+    has_mag_key: bool,
+) -> u64 {
+    let g = GameState.new(300u32 + quest.to_u32() * 16u32 + level.to_u32())
+    dg_test_start_slot(mut g, quest == 2u8)
+    g.session.triforce_mask = TRIFORCE_ALL_8_MASK
+    let meta = dungeon_meta(quest, level)
+    let entry_desc = dungeon_room_desc(quest, level, meta.entry_room)
+    let entry_bank = dg_door_side_for_tpl(entry_desc.template_id, .Down)
+    let start_state: u64 = meta.entry_room.to_u64() * 10u64 + 1u64 * 2u64 + entry_bank.to_u64()
+
+    let vis_mask: u64 = 1u64 << meta.entry_room.to_u64()
+    let item_flags: u16 = 0u16
+    let ladder = start_ladder
+    let mag_key = has_mag_key
+
+    // State index = room_id (0..63) * 10 + entry_side (0..4) * 2 + bank_side (0..1) -> 640 states
+    let reach: [bool; 640] = [false; 640]
+    let q_buf: [u16; 640] = [0u16; 640]
+
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0u64..640u64 {
+            reach[i] = false
+        }
+        let qh: u64 = 0u64
+        let qt: u64 = 0u64
+        reach[start_state] = true
+        q_buf[qt] = start_state.to_u16()
+        qt += 1u64
+
+        while qh < qt {
+            let st = q_buf[qh].to_u64()
+            qh += 1u64
+            let r = (st / 10u64).to_u8()
+            let es = ((st % 10u64) / 2u64).to_u8()
+            let bs = (st & 1u64).to_u8()
+            let desc = dungeon_room_desc(quest, level, r)
+            if !desc.active {
+                continue
+            }
+
+            let rbit = 1u64 << r.to_u64()
+            if (vis_mask & rbit) == 0u64 {
+                vis_mask |= rbit
+                changed = true
+            }
+            if (desc.special is .HungryGoriya) && (item_flags & DFLAG_GORIYA_FED) == 0u16 {
+                item_flags |= DFLAG_GORIYA_FED
+                changed = true
+            }
+            if desc.special is .Q2Mugger {
+                let mbit = if desc.aux_param == 0u8 { DFLAG_MUGGER0_PAID } else { DFLAG_MUGGER1_PAID }
+                if (item_flags & mbit) == 0u16 {
+                    item_flags |= mbit
+                    changed = true
+                }
+            }
+            if (desc.special is .RupeeBoss) && (item_flags & DFLAG_RUPEE_BOSS_DONE) == 0u16 {
+                item_flags |= DFLAG_RUPEE_BOSS_DONE
+                changed = true
+            }
+
+            if ladder {
+                let opp_st = r.to_u64() * 10u64 + es.to_u64() * 2u64 + (1u8 - bs).to_u64()
+                if !reach[opp_st] {
+                    reach[opp_st] = true
+                    q_buf[qt] = opp_st.to_u16()
+                    qt += 1u64
+                }
+            }
+
+            let pmask = dg_live_m3_eval_doors(mut g, level, r, es, vis_mask, item_flags, has_bombs, mag_key)
+            for dir_i in 0u8..4u8 {
+                if (pmask & (1u8 << dir_i)) == 0u8 {
+                    continue
+                }
+                let dir: Direction = match Direction.from_u8(dir_i) {
+                    .Some(d) => d
+                    .None => .Up
+                }
+                if dg_door_side_for_tpl(desc.template_id, dir) != bs {
+                    continue
+                }
+                let nbr_opt = dungeon_neighbor_room(r, dir)
+                let .Some(nbr) = nbr_opt else {
+                    continue
+                }
+                let ndesc = dungeon_room_desc(quest, level, nbr)
+                if !ndesc.active {
+                    continue
+                }
+                let arr_es = dir.opposite().to_u8()
+                let arr_bs = dg_door_side_for_tpl(ndesc.template_id, dir.opposite())
+                let nxt = nbr.to_u64() * 10u64 + arr_es.to_u64() * 2u64 + arr_bs.to_u64()
+                if !reach[nxt] {
+                    reach[nxt] = true
+                    q_buf[qt] = nxt.to_u16()
+                    qt += 1u64
+                }
+            }
+
+            let st_side = dg_stair_side_for_tpl(desc.template_id)
+            if !(desc.stair_kind is .None) && (st_side == bs || ladder) {
+                match desc.stair_kind {
+                    .BasementItem => {
+                        if desc.stair_target == ItemId.Stepladder.to_u8() && !ladder {
+                            ladder = true
+                            changed = true
+                        }
+                        if desc.stair_target == ItemId.MagicalKey.to_u8() && !mag_key {
+                            mag_key = true
+                            changed = true
+                        }
+                    }
+                    .TunnelBidirectional | .TunnelOneWay => {
+                        let dst = desc.stair_target
+                        let ddesc = dungeon_room_desc(quest, level, dst)
+                        if ddesc.active {
+                            let dbs = dg_stair_side_for_tpl(ddesc.template_id)
+                            // Worst-case entry_side = 4 (no scroll entry-side shutter hold after tunnel!)
+                            let nxt = dst.to_u64() * 10u64 + 4u64 * 2u64 + dbs.to_u64()
+                            if !reach[nxt] {
+                                reach[nxt] = true
+                                q_buf[qt] = nxt.to_u16()
+                                qt += 1u64
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+
+    // Reverse reachability: EVERY reachable (room, entry_side, bank) MUST return cleanly to entry_room!
+    let can_ret: [bool; 640] = [false; 640]
+    for st in 0u64..640u64 {
+        if reach[st] && (st / 10u64).to_u8() == meta.entry_room {
+            can_ret[st] = true
+        }
+    }
+    let rev_changed = true
+    while rev_changed {
+        rev_changed = false
+        for st in 0u64..640u64 {
+            if !reach[st] || can_ret[st] {
+                continue
+            }
+            let r = (st / 10u64).to_u8()
+            let es = ((st % 10u64) / 2u64).to_u8()
+            let bs = (st & 1u64).to_u8()
+            let desc = dungeon_room_desc(quest, level, r)
+            let ok = false
+
+            if ladder && can_ret[r.to_u64() * 10u64 + es.to_u64() * 2u64 + (1u8 - bs).to_u64()] {
+                ok = true
+            }
+            if !ok {
+                let pmask = dg_live_m3_eval_doors(mut g, level, r, es, vis_mask, item_flags, has_bombs, mag_key)
+                for dir_i in 0u8..4u8 {
+                    if (pmask & (1u8 << dir_i)) == 0u8 {
+                        continue
+                    }
+                    let dir: Direction = match Direction.from_u8(dir_i) {
+                        .Some(d) => d
+                        .None => .Up
+                    }
+                    if dg_door_side_for_tpl(desc.template_id, dir) != bs {
+                        continue
+                    }
+                    if dungeon_neighbor_room(r, dir) is .Some(nbr) {
+                        let ndesc = dungeon_room_desc(quest, level, nbr)
+                        if ndesc.active {
+                            let arr_es = dir.opposite().to_u8()
+                            let arr_bs = dg_door_side_for_tpl(ndesc.template_id, dir.opposite())
+                            if can_ret[nbr.to_u64() * 10u64 + arr_es.to_u64() * 2u64 + arr_bs.to_u64()] {
+                                ok = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if !ok && (desc.stair_kind is .TunnelBidirectional | .TunnelOneWay) {
+                let st_side = dg_stair_side_for_tpl(desc.template_id)
+                if st_side == bs || ladder {
+                    let dst = desc.stair_target
+                    let ddesc = dungeon_room_desc(quest, level, dst)
+                    if ddesc.active {
+                        let dbs = dg_stair_side_for_tpl(ddesc.template_id)
+                        if can_ret[dst.to_u64() * 10u64 + 4u64 * 2u64 + dbs.to_u64()] {
+                            ok = true
+                        }
+                    }
+                }
+            }
+            if ok {
+                can_ret[st] = true
+                rev_changed = true
+            }
+        }
+    }
+
+    let trapped: u32 = 0u32
+    for st in 0u64..640u64 {
+        if reach[st] && !can_ret[st] {
+            trapped += 1u32
+        }
+    }
+    assert trapped == 0u32
+    // Boss -> Triforce/Zelda shutter MUST remain strictly CLOSED in live M3 (zero boss bypass!)
+    assert (vis_mask & (1u64 << meta.triforce_room.to_u64())) == 0u64
+    vis_mask
+}
+
+test "dg_solvability_bfs_live_m3_state_space_zero_trap" {
+    for q in 1u8..=2u8 {
+        for lv in 1u8..=9u8 {
+            // Exhaustive check across BOTH has_bombs=false & true, BOTH ladder=false & true, BOTH keys=false & true!
+            let vis_b0 = dg_verify_live_m3_state_space(q, lv, false, false, false)
+            let _ = dg_verify_live_m3_state_space(q, lv, false, true, true)
+            let _ = dg_verify_live_m3_state_space(q, lv, true, false, false)
+            let vis_b1 = dg_verify_live_m3_state_space(q, lv, true, true, true)
+
+            // Verify forward combat dead-end rooms were NEVER bypassed in live M3!
+            if q == 1u8 && lv == 1u8 {
+                assert (vis_b1 & (1u64 << 28u64)) == 0u64 // Q1 L1 r28 (Boomerang) stays combat-gated!
+            } else if q == 2u8 && lv == 1u8 {
+                assert (vis_b1 & (1u64 << 37u64)) == 0u64 // Q2 L1 r37 (1-door PushBlock) stays combat-gated!
+            } else if q == 1u8 && lv == 6u8 {
+                assert (vis_b1 & (1u64 << 18u64)) == 0u64 // Q1 L6 r18 (1-door DarkPushBlock) stays combat-gated!
+            }
+            assert vis_b0 != 0u64
+        }
+    }
+
+    // Exhaustive 401-room PushBlock forward-shutter & M4 enemy-sync invariant sweep:
+    // 1. ZERO unvisited PushBlockShutter / DarkPushBlock room may EVER open from any neighbor
+    //    even if EVERY OTHER room in the dungeon is visited!
+    // 2. 1-door dead-end PushBlock rooms NEVER open even if all 64 rooms are visited!
+    // 3. Multi-door PushBlock rooms open in 0-enemy M3 ONLY when P itself is visited, and slam
+    //    strictly CLOSED under dungeon_sync_enemy_shutters whenever M4 spawns live enemies!
+    let checked_pb_edges: u32 = 0u32
+    for q in 1u8..=2u8 {
+        for lv in 1u8..=9u8 {
+            let meta = dungeon_meta(q, lv)
+            let g_pb = GameState.new(350u32 + q.to_u32() * 16u32 + lv.to_u32())
+            dg_test_start_slot(mut g_pb, q == 2u8)
+            g_pb.session.triforce_mask = TRIFORCE_ALL_8_MASK
+            let di = (lv - 1u8).to_u64()
+
+            for n in 0u8..meta.room_count {
+                let pdesc = dungeon_nth_room_desc(q, lv, n)
+                let is_pb_shutter = (pdesc.special is .PushBlockShutter)
+                    || ((pdesc.special is .DarkPushBlock) && (pdesc.flags & DROOM_FLAG_STAIR_BY_PUSH) == 0u8)
+                if !is_pb_shutter {
+                    continue
+                }
+                let p_deg: u8 = 0u8
+                for k in 0u8..4u8 {
+                    if !(pdesc.doors[k.to_u64()] is .SolidWall) {
+                        p_deg += 1u8
+                    }
+                }
+                for k in 0u8..4u8 {
+                    if !(pdesc.doors[k.to_u64()] is .Shutter) {
+                        continue
+                    }
+                    let pdir: Direction = match Direction.from_u8(k) {
+                        .Some(d) => d
+                        .None => .Up
+                    }
+                    let .Some(r_id) = dungeon_neighbor_room(pdesc.room_id, pdir) else {
+                        continue
+                    }
+                    let back_dir = pdir.opposite()
+                    let back_bit = 1u8 << back_dir.to_u8()
+                    let all_except_p = meta.room_mask & ~(1u64 << pdesc.room_id.to_u64())
+
+                    // (a) P unvisited (every other room visited): R -> P MUST stay strictly Shutter!
+                    let pm_unvis = dg_live_m3_eval_doors(mut g_pb, lv, r_id, 4u8, all_except_p, 0u16, true, true)
+                    assert (pm_unvis & back_bit) == 0u8
+
+                    // (b) P visited: 1-door dead-ends stay Shutter; deg >= 2 enforces live M4 combat gate
+                    //     before clear and opens cleanly ONLY once enemies are cleared!
+                    let pm_vis = dg_live_m3_eval_doors(mut g_pb, lv, r_id, 4u8, meta.room_mask, 0u16, true, true)
+                    if p_deg < 2u8 {
+                        assert (pm_vis & back_bit) == 0u8
+                    } else {
+                        assert (pm_vis & back_bit) != 0u8
+                        g_pb.flow.mode = .Dungeon
+                        g_pb.room.dungeon_id = lv
+                        g_pb.room.screen_id = r_id
+                        g_pb.session_dungeon_visited[di] = meta.room_mask
+                        g_pb.dungeon.entry_door_held_open = false
+                        g_pb.player.autowalk_fp = 0i32
+                        reset_dungeon_history(mut g_pb)
+                        load_dungeon_room(mut g_pb, lv, r_id)
+                        if g_pb.room.active_enemies > 0u8 {
+                            assert g_pb.room.doors[back_dir.to_u8().to_u64()] == .Shutter
+                            dungeon_on_room_enemies_cleared(mut g_pb)
+                            assert g_pb.room.doors[back_dir.to_u8().to_u64()] == .Open
+                        } else {
+                            assert g_pb.room.doors[back_dir.to_u8().to_u64()] == .Open
+                            g_pb.room.active_enemies = 2u8
+                            g_pb.room.screen_initial_enemies = 2u8
+                            dungeon_sync_enemy_shutters(mut g_pb)
+                            assert g_pb.room.doors[back_dir.to_u8().to_u64()] == .Shutter
+                        }
+                    }
+                    checked_pb_edges += 1u32
+                }
+            }
+        }
+    }
+    assert checked_pb_edges >= 9u32
+}
+
+// =========================================================================
+// Test 12: Live Multi-Room Return-Shutter, Boss Retreat & Non-Bypass Repros
+// =========================================================================
+
+priv fn dg_test_door_btn(dir: Direction) -> u32 {
+    match dir {
+        .Up => BTN_UP
+        .Down => BTN_DOWN
+        .Left => BTN_LEFT
+        .Right => BTN_RIGHT
+    }
+}
+
+priv fn dg_test_align_at_door(mut g: GameState, dir: Direction) {
+    match dir {
+        .Up => g.player.set_pos_px(120i32, 88i32)
+        .Down => g.player.set_pos_px(120i32, 192i32)
+        .Left => g.player.set_pos_px(32i32, 144i32)
+        .Right => g.player.set_pos_px(208i32, 144i32)
+    }
+}
+
+priv fn dg_test_walk_door(mut g: GameState, dir: Direction, expect_room: u8) {
+    let start_room = g.room.screen_id
+    dg_test_align_at_door(mut g, dir)
+    let btn = dg_test_door_btn(dir)
+    for _ in 0u32..32u32 {
+        if g.flow.mode is .ScrollTransition {
+            break
+        }
+        let _ = g.step_frame(btn)
+    }
+    assert g.flow.mode == .ScrollTransition
+    dg_test_step_n(mut g, 92u32, 0u32) // settle 44f/64f scroll + full 22f autowalk (triggers dungeon_on_autowalk_complete!)
+    assert g.flow.mode == .Dungeon
+    assert g.room.screen_id == expect_room
+    assert g.room.screen_id != start_room
+    assert g.player.autowalk_fp == 0i32
+}
+
+priv fn dg_test_scroll_to_room_before_autowalk(mut g: GameState, dir: Direction, expect_room: u8) {
+    dg_test_align_at_door(mut g, dir)
+    let btn = dg_test_door_btn(dir)
+    for _ in 0u32..32u32 {
+        if g.flow.mode is .ScrollTransition {
+            break
+        }
+        let _ = g.step_frame(btn)
+    }
+    assert g.flow.mode == .ScrollTransition
+    let scroll_f = if dir.is_horizontal() { 64u32 } else { 44u32 }
+    dg_test_step_n(mut g, scroll_f, 0u32)
+    assert g.flow.mode == .Dungeon
+    assert g.room.screen_id == expect_room
+    assert g.player.autowalk_fp > 0i32
+}
+
+priv fn dg_test_assert_door_blocked(mut g: GameState, dir: Direction) {
+    let start_room = g.room.screen_id
+    dg_test_align_at_door(mut g, dir)
+    let btn = dg_test_door_btn(dir)
+    dg_test_step_n(mut g, 36u32, btn)
+    assert g.flow.mode == .Dungeon
+    assert g.room.screen_id == start_room
+}
+
+test "dg_five_door_types_return_shutter_and_boss_retreat" {
+    // 1. Q1 L9: r59 -> r51 -> r43 -> r51 -> r59 (with 8 shards) + 7-shard negative check + M4 enemy check!
+    let g1 = GameState.new(401u32)
+    dg_test_start_slot(mut g1, false)
+    g1.session.triforce_mask = 0x007Fu16 // 7 shards -> CLOSED on BOTH sides!
+    dungeon_enter(mut g1, 9u8)
+    dg_test_step_n(mut g1, 24u32, 0u32)
+    assert g1.room.screen_id == 59u8 && g1.room.doors[0u64] == .Shutter
+    g1.room.screen_id = 51u8
+    load_dungeon_room(mut g1, 9u8, 51u8)
+    assert g1.room.doors[1u64] == .Shutter // <8 shards keeps r51.S strictly CLOSED!
+
+    g1.session.triforce_mask = TRIFORCE_ALL_8_MASK
+    dungeon_enter(mut g1, 9u8)
+    dg_test_step_n(mut g1, 24u32, 0u32)
+    assert g1.room.screen_id == 59u8 && g1.room.doors[0u64] == .Open
+    dg_test_walk_door(mut g1, .Up, 51u8)
+    dg_test_walk_door(mut g1, .Up, 43u8)
+    dg_test_walk_door(mut g1, .Down, 51u8)
+    assert g1.room.doors[1u64] == .Open // Return shutter back to L9GateOldMan stays OPEN!
+    dg_test_walk_door(mut g1, .Down, 59u8)
+    // Verify M4 enemy spawn on r59 -> r51 keeps resolved L9GateOldMan return door OPEN on autowalk complete!
+    dg_test_align_at_door(mut g1, .Up)
+    for _ in 0u32..32u32 {
+        if g1.flow.mode is .ScrollTransition {
+            break
+        }
+        let _ = g1.step_frame(BTN_UP)
+    }
+    dg_test_step_n(mut g1, 44u32, 0u32)
+    assert g1.flow.mode == .Dungeon && g1.room.screen_id == 51u8
+    g1.room.active_enemies = 4u8
+    g1.room.screen_initial_enemies = 4u8
+    dg_test_step_n(mut g1, 24u32, 0u32)
+    assert g1.room.doors[1u64] == .Open // Permanently resolved L9GateOldMan stays open in M4 too!
+
+    // 2. Q2 L9: r59 -> r51 -> r52 -> r51 -> r59 (with 8 shards) + 0-bomb 1-way Tunnel escape:
+    //    r53 -> 1-way tunnel -> r34 -> r42 (unvisited r50 stays STRICTLY .Shutter!)
+    //    -> 0-bomb Q2 Walk-Through escape r42 -> r34 -> E(WT) r35 -> E r36 -> E(WT) r37 -> S(WT) r45 -> S r53 -> W r52 -> W r51 -> S r59!
+    let g2 = GameState.new(402u32)
+    dg_test_start_slot(mut g2, true)
+    g2.session.triforce_mask = TRIFORCE_ALL_8_MASK
+    g2.session.bombs = 0u8
+    dungeon_enter(mut g2, 9u8)
+    dg_test_step_n(mut g2, 24u32, 0u32)
+    dg_test_walk_door(mut g2, .Up, 51u8)
+    dg_test_walk_door(mut g2, .Right, 52u8)
+    dg_test_walk_door(mut g2, .Left, 51u8)
+    assert g2.room.doors[1u64] == .Open
+    dg_test_walk_door(mut g2, .Down, 59u8)
+    // Take 1-way Tunnel r53 -> r34 with 0 bombs and r50 NEVER visited:
+    dg_test_walk_door(mut g2, .Up, 51u8)
+    dg_test_walk_door(mut g2, .Right, 52u8)
+    dg_test_walk_door(mut g2, .Right, 53u8)
+    assert !is_dungeon_room_visited(g2, 9u8, 50u8)
+    g2.player.set_pos_px(11i32 * 16i32, PLAYFIELD_Y_I32 + 3i32 * 16i32)
+    let _ = g2.step_frame(0u32)
+    assert g2.flow.mode == .Basement && g2.dungeon.basement_kind == BASEMENT_KIND_TUNNEL_ONEWAY
+    dg_test_step_n(mut g2, 70u32, BTN_DOWN)
+    dg_test_step_n(mut g2, 105u32, BTN_RIGHT)
+    dg_test_step_n(mut g2, 80u32, BTN_UP)
+    assert g2.flow.mode == .Dungeon && g2.room.screen_id == 34u8
+    dg_test_walk_door(mut g2, .Down, 42u8)
+    assert !is_dungeon_room_visited(g2, 9u8, 50u8)
+    assert g2.room.doors[1u64] == .Shutter // Zero forward bypass into unvisited r50!
+    dg_test_assert_door_blocked(mut g2, .Down)
+    // Escape 0-bomb via authentic Q2 Walk-Through loop back to Entry r59!
+    dg_test_walk_door(mut g2, .Up, 34u8)
+    dg_test_walk_door(mut g2, .Right, 35u8)
+    dg_test_walk_door(mut g2, .Right, 36u8)
+    dg_test_walk_door(mut g2, .Right, 37u8)
+    assert g2.room.doors[1u64] == .WalkThrough
+    dg_test_walk_door(mut g2, .Down, 45u8)
+    assert g2.room.doors[0u64] == .WalkThrough
+    dg_test_walk_door(mut g2, .Down, 53u8)
+    dg_test_walk_door(mut g2, .Left, 52u8)
+    dg_test_walk_door(mut g2, .Left, 51u8)
+    dg_test_walk_door(mut g2, .Down, 59u8)
+
+    // 3. Q1 L7: r27 (feed Goriya) -> r26 -> r25 -> r26 -> r27 (+ unfed negative check on BOTH sides!)
+    let g3 = GameState.new(403u32)
+    dg_test_start_slot(mut g3, false)
+    g3.session.b_items_bitmask |= BITEM_BIT_FOOD
+    g3.session.equipped_b = 6u8
+    dungeon_enter(mut g3, 7u8)
+    dg_test_step_n(mut g3, 24u32, 0u32)
+    g3.room.screen_id = 26u8
+    load_dungeon_room(mut g3, 7u8, 26u8)
+    assert g3.room.doors[3u64] == .Shutter // Unfed Goriya stays CLOSED on neighbor side!
+    dg_test_assert_door_blocked(mut g3, .Right)
+    g3.room.screen_id = 27u8
+    load_dungeon_room(mut g3, 7u8, 27u8)
+    assert g3.room.doors[2u64] == .Shutter && g3.room.doors[3u64] == .Shutter
+    dg_test_assert_door_blocked(mut g3, .Left)
+    dg_test_press_release(mut g3, BTN_B) // Feed Hungry Goriya!
+    assert g3.room.doors[2u64] == .Open && g3.room.doors[3u64] == .Open
+    dg_test_walk_door(mut g3, .Left, 26u8)
+    dg_test_walk_door(mut g3, .Left, 25u8)
+    dg_test_walk_door(mut g3, .Right, 26u8)
+    assert g3.room.doors[3u64] == .Open
+    dg_test_walk_door(mut g3, .Right, 27u8)
+
+    // 4. Q2 L4: r18 (pay Mugger) -> r10 -> r11 -> r10 -> r18 (+ unpaid negative check on BOTH sides!)
+    let g4 = GameState.new(404u32)
+    dg_test_start_slot(mut g4, true)
+    g4.session.rupees = 100u8
+    g4.session.keys = 2u8
+    dungeon_enter(mut g4, 4u8)
+    dg_test_step_n(mut g4, 24u32, 0u32)
+    g4.room.screen_id = 10u8
+    load_dungeon_room(mut g4, 4u8, 10u8)
+    assert g4.room.doors[1u64] == .Shutter // Unpaid Mugger stays CLOSED on neighbor side!
+    g4.room.screen_id = 18u8
+    load_dungeon_room(mut g4, 4u8, 18u8)
+    assert g4.room.doors[0u64] == .Shutter
+    assert dungeon_pay_mugger(mut g4, false)
+    flush_rupee_tick(mut g4)
+    assert g4.room.doors[0u64] == .Open
+    dg_test_walk_door(mut g4, .Up, 10u8)
+    assert dungeon_try_unlock_door(mut g4, .Right) // r10 E -> r11 BossRoom
+    dg_test_walk_door(mut g4, .Right, 11u8)
+    assert g4.room.doors[3u64] == .Shutter // Boss -> Triforce r12 stays CLOSED!
+    dg_test_walk_door(mut g4, .Left, 10u8)
+    assert g4.room.doors[1u64] == .Open
+    dg_test_walk_door(mut g4, .Down, 18u8)
+
+    // 5. Q2 L5: r58 (clear + push block) -> r57 -> r49 -> r57 (clear Blue Darknuts) -> r58 -> r59 (0 bombs!)
+    let g5 = GameState.new(405u32)
+    dg_test_start_slot(mut g5, true)
+    g5.session.bombs = 0u8
+    dungeon_enter(mut g5, 5u8)
+    dg_test_step_n(mut g5, 24u32, 0u32)
+    dg_test_walk_door(mut g5, .Left, 58u8)
+    assert g5.room.doors[2u64] == .Shutter
+    assert g5.room.active_enemies > 0u8 // Live M4 Like Likes gate r58 push block!
+    g5.player.set_pos_px(80i32, 160i32) // below (5,5)
+    dg_test_step_n(mut g5, 20u32, BTN_UP)
+    assert !g5.dungeon.block_pushed && g5.room.doors[2u64] == .Shutter
+    dungeon_on_room_enemies_cleared(mut g5)
+    dg_test_step_n(mut g5, 20u32, BTN_UP) // push (5,5) UP -> opens W shutter!
+    assert g5.room.doors[2u64] == .Open
+    dg_test_walk_door(mut g5, .Left, 57u8)
+    dg_test_walk_door(mut g5, .Up, 49u8)
+    dg_test_walk_door(mut g5, .Down, 57u8)
+    assert g5.room.active_enemies > 0u8 && g5.room.doors[3u64] == .Shutter // Live Blue Darknuts gate r57.E!
+    dungeon_on_room_enemies_cleared(mut g5)
+    assert g5.room.doors[3u64] == .Open // Opens cleanly once r57 is cleared!
+    dg_test_walk_door(mut g5, .Right, 58u8)
+    dg_test_walk_door(mut g5, .Right, 59u8)
+
+    // 6. Q2 L7: r17 (pay Mugger #1) -> r09 -> r10 -> r09 -> r17 (0 bombs! Mugger #2 stays CLOSED!)
+    let g6 = GameState.new(406u32)
+    dg_test_start_slot(mut g6, true)
+    g6.session.rupees = 100u8
+    g6.session.bombs = 0u8
+    dungeon_enter(mut g6, 7u8)
+    dg_test_step_n(mut g6, 24u32, 0u32)
+    g6.room.screen_id = 17u8
+    load_dungeon_room(mut g6, 7u8, 17u8)
+    assert dungeon_pay_mugger(mut g6, false)
+    flush_rupee_tick(mut g6)
+    dg_test_walk_door(mut g6, .Up, 9u8)
+    dg_test_walk_door(mut g6, .Right, 10u8)
+    dg_test_walk_door(mut g6, .Left, 9u8)
+    assert g6.room.doors[1u64] == .Open
+    dg_test_walk_door(mut g6, .Down, 17u8)
+    // Verify Mugger #2 (r38 <-> r46) stays strictly CLOSED on BOTH sides when only Mugger #1 was paid!
+    g6.room.screen_id = 46u8
+    load_dungeon_room(mut g6, 7u8, 46u8)
+    assert g6.room.doors[0u64] == .Shutter
+    g6.room.screen_id = 38u8
+    load_dungeon_room(mut g6, 7u8, 38u8)
+    assert g6.room.doors[1u64] == .Shutter
+
+    // 7. Q2 L8: r36 (feed Goriya) -> r28 (BossRoom) -> autowalk complete -> walk South back to r36
+    //    AND verify r28.W -> r27 TriforceRoom stays STRICTLY CLOSED until dungeon_on_boss_defeated!
+    let g7 = GameState.new(407u32)
+    dg_test_start_slot(mut g7, true)
+    g7.session.b_items_bitmask |= BITEM_BIT_FOOD
+    g7.session.equipped_b = 6u8
+    dungeon_enter(mut g7, 8u8)
+    dg_test_step_n(mut g7, 24u32, 0u32)
+    // Unfed check: r28.S -> r36 MUST be CLOSED when Goriya unfed!
+    g7.room.screen_id = 28u8
+    load_dungeon_room(mut g7, 8u8, 28u8)
+    assert g7.room.doors[1u64] == .Shutter && g7.room.doors[2u64] == .Shutter
+    // Feed Goriya in r36 -> enter r28 BossRoom -> autowalk completes -> South stays OPEN, West stays CLOSED!
+    g7.room.screen_id = 36u8
+    load_dungeon_room(mut g7, 8u8, 36u8)
+    dg_test_press_release(mut g7, BTN_B)
+    assert g7.room.doors[0u64] == .Open
+    dg_test_walk_door(mut g7, .Up, 28u8)
+    assert g7.room.doors[1u64] == .Open    // Retreat South back to fed r36 stays OPEN after autowalk!
+    assert g7.room.doors[2u64] == .Shutter // Boss -> Triforce r27 stays strictly CLOSED!
+    dg_test_assert_door_blocked(mut g7, .Left)
+    dg_test_walk_door(mut g7, .Down, 36u8) // Retreated cleanly to r36!
+    // Re-enter r28, defeat boss -> West shutter to r27 TriforceRoom opens!
+    dg_test_walk_door(mut g7, .Up, 28u8)
+    assert g7.room.doors[2u64] == .Shutter
+    dungeon_on_boss_defeated(mut g7)
+    assert g7.room.doors[2u64] == .Open
+    dg_test_walk_door(mut g7, .Left, 27u8)
+
+    // 7b. Q1 L6 BossRoom entrance retreat (r03 -> W -> r02 BossRoom -> E -> r03; W -> r01 Triforce stays CLOSED!)
+    let g7b = GameState.new(408u32)
+    dg_test_start_slot(mut g7b, false)
+    dungeon_enter(mut g7b, 6u8)
+    dg_test_step_n(mut g7b, 24u32, 0u32)
+    g7b.room.screen_id = 3u8
+    load_dungeon_room(mut g7b, 6u8, 3u8)
+    dungeon_on_room_enemies_cleared(mut g7b)
+    dg_test_walk_door(mut g7b, .Left, 2u8)
+    assert g7b.room.doors[3u64] == .Open    // Retreat East back to r03 stays OPEN!
+    assert g7b.room.doors[2u64] == .Shutter // Boss -> Triforce r01 stays strictly CLOSED!
+    dg_test_assert_door_blocked(mut g7b, .Left)
+    dg_test_walk_door(mut g7b, .Right, 3u8)
+
+    // 8. Negative Non-Bypass Assertions: Q1 L1 r27->r28, Q2 L1 r36->r37, Q1 L6 r19->r18, Q1 L5 r28->r29!
+    let gn = GameState.new(409u32)
+    dg_test_start_slot(mut gn, false)
+    dungeon_enter(mut gn, 1u8)
+    dg_test_step_n(mut gn, 24u32, 0u32)
+    gn.room.screen_id = 27u8
+    load_dungeon_room(mut gn, 1u8, 27u8)
+    assert gn.room.doors[3u64] == .Shutter // Q1 L1 r27 -> E -> r28 stays CLOSED!
+    dg_test_assert_door_blocked(mut gn, .Right)
+
+    // Q1 L6 r19 -> W -> r18 (1-door dead-end DarkPushBlock) stays CLOSED!
+    dungeon_enter(mut gn, 6u8)
+    dg_test_step_n(mut gn, 24u32, 0u32)
+    gn.room.screen_id = 19u8
+    load_dungeon_room(mut gn, 6u8, 19u8)
+    assert gn.room.doors[2u64] == .Shutter
+    dg_test_assert_door_blocked(mut gn, .Left)
+
+    // Q1 L5 r28 -> E -> r29 (RupeeBoss): CLOSED before clear, OPEN after DFLAG_RUPEE_BOSS_DONE!
+    dungeon_enter(mut gn, 5u8)
+    dg_test_step_n(mut gn, 24u32, 0u32)
+    gn.room.screen_id = 28u8
+    load_dungeon_room(mut gn, 5u8, 28u8)
+    assert gn.room.doors[3u64] == .Shutter
+    gn.working_slot[0u64].dungeons[4u64].item_flags |= DFLAG_RUPEE_BOSS_DONE
+    load_dungeon_room(mut gn, 5u8, 28u8)
+    assert gn.room.doors[3u64] == .Open
+
+    // Q2 L1 r36 -> E -> r37 (1-door dead-end PushBlockShutter) stays CLOSED!
+    let gn2 = GameState.new(410u32)
+    dg_test_start_slot(mut gn2, true)
+    dungeon_enter(mut gn2, 1u8)
+    dg_test_step_n(mut gn2, 24u32, 0u32)
+    gn2.room.screen_id = 36u8
+    load_dungeon_room(mut gn2, 1u8, 36u8)
+    assert gn2.room.doors[3u64] == .Shutter
+    dg_test_assert_door_blocked(mut gn2, .Right)
+
+    // 9. Iter 4 Regression Proof 1: Q1 L8 r36 Manhandla #3 + 6-Screen History Consistency (Visit 1/2/3)!
+    let gm1 = GameState.new(411u32)
+    dg_test_start_slot(mut gm1, false)
+    gm1.session.keys = 1u8
+    dungeon_enter(mut gm1, 8u8)
+    dg_test_step_n(mut gm1, 24u32, 0u32)
+    dg_test_walk_door(mut gm1, .Up, 51u8)
+    assert dungeon_try_unlock_door(mut gm1, .Up)
+    dg_test_walk_door(mut gm1, .Up, 43u8)
+    dg_test_walk_door(mut gm1, .Up, 35u8)
+    assert !is_dungeon_room_visited(gm1, 8u8, 44u8)
+    // Visit 1: r35 -> r36 with Manhandla #3 spawned -> r36.S MUST stay .Shutter!
+    dg_test_scroll_to_room_before_autowalk(mut gm1, .Right, 36u8)
+    gm1.room.active_enemies = 1u8
+    gm1.room.screen_initial_enemies = 1u8
+    dg_test_step_n(mut gm1, 24u32, 0u32)
+    assert gm1.player.autowalk_fp == 0i32
+    assert gm1.room.doors[1u64] == .Shutter
+    assert gm1.room_tiles[9u64 * 16u64 + 7u64] == TileKind.DoorShutter.to_u8()
+    dg_test_assert_door_blocked(mut gm1, .Down)
+    // Retreat West -> Visit 2 -> r36.S MUST stay .Shutter!
+    dg_test_walk_door(mut gm1, .Left, 35u8)
+    dg_test_scroll_to_room_before_autowalk(mut gm1, .Right, 36u8)
+    gm1.room.active_enemies = 1u8
+    gm1.room.screen_initial_enemies = 1u8
+    dg_test_step_n(mut gm1, 24u32, 0u32)
+    assert gm1.room.doors[1u64] == .Shutter
+    dg_test_assert_door_blocked(mut gm1, .Down)
+    // Retreat West & evict r36 from 6-screen ring buffer -> Visit 3 -> r36.S MUST STILL be .Shutter!
+    dg_test_walk_door(mut gm1, .Left, 35u8)
+    record_screen_exit(mut gm1, 8u8, 50u8, 0u8, 0u8)
+    record_screen_exit(mut gm1, 8u8, 52u8, 0u8, 0u8)
+    record_screen_exit(mut gm1, 8u8, 28u8, 0u8, 0u8)
+    record_screen_exit(mut gm1, 8u8, 27u8, 0u8, 0u8)
+    record_screen_exit(mut gm1, 8u8, 19u8, 0u8, 0u8)
+    record_screen_exit(mut gm1, 8u8, 11u8, 0u8, 0u8)
+    assert lookup_screen_enemies(gm1, 8u8, 36u8).is_none()
+    dg_test_scroll_to_room_before_autowalk(mut gm1, .Right, 36u8)
+    gm1.room.active_enemies = 1u8
+    gm1.room.screen_initial_enemies = 1u8
+    dg_test_step_n(mut gm1, 24u32, 0u32)
+    assert gm1.room.doors[1u64] == .Shutter
+    dg_test_assert_door_blocked(mut gm1, .Down)
+
+    // 10. Iter 4 Regression Proof 2: Q2 L9 r42 Blue Lanmolas (1-way tunnel r53 -> r34 -> r42, r50 unvisited)!
+    let gm2 = GameState.new(412u32)
+    dg_test_start_slot(mut gm2, true)
+    gm2.session.triforce_mask = TRIFORCE_ALL_8_MASK
+    gm2.session.bombs = 0u8
+    dungeon_enter(mut gm2, 9u8)
+    dg_test_step_n(mut gm2, 24u32, 0u32)
+    dg_test_walk_door(mut gm2, .Up, 51u8)
+    dg_test_walk_door(mut gm2, .Right, 52u8)
+    dg_test_walk_door(mut gm2, .Right, 53u8)
+    assert !is_dungeon_room_visited(gm2, 9u8, 50u8)
+    gm2.player.set_pos_px(11i32 * 16i32, PLAYFIELD_Y_I32 + 3i32 * 16i32)
+    let _ = gm2.step_frame(0u32)
+    assert gm2.flow.mode == .Basement && gm2.dungeon.basement_kind == BASEMENT_KIND_TUNNEL_ONEWAY
+    dg_test_step_n(mut gm2, 70u32, BTN_DOWN)
+    dg_test_step_n(mut gm2, 105u32, BTN_RIGHT)
+    dg_test_step_n(mut gm2, 80u32, BTN_UP)
+    assert gm2.flow.mode == .Dungeon && gm2.room.screen_id == 34u8
+    dg_test_scroll_to_room_before_autowalk(mut gm2, .Down, 42u8)
+    gm2.room.active_enemies = 2u8
+    gm2.room.screen_initial_enemies = 2u8
+    dg_test_step_n(mut gm2, 24u32, 0u32)
+    assert gm2.room.doors[1u64] == .Shutter
+    assert gm2.room_tiles[9u64 * 16u64 + 7u64] == TileKind.DoorShutter.to_u8()
+    dg_test_assert_door_blocked(mut gm2, .Down)
+
+    // 11. Iter 4 Regression Proof 3: Q2 L5 r57 Even With r58 Visited + Live M4 Blue Darknuts!
+    let gm3 = GameState.new(413u32)
+    dg_test_start_slot(mut gm3, true)
+    dungeon_enter(mut gm3, 5u8)
+    dg_test_step_n(mut gm3, 24u32, 0u32)
+    dg_test_walk_door(mut gm3, .Left, 58u8)
+    assert gm3.room.active_enemies > 0u8
+    dungeon_on_room_enemies_cleared(mut gm3)
+    gm3.player.set_pos_px(80i32, 160i32)
+    dg_test_step_n(mut gm3, 20u32, BTN_UP) // Push (5,5) Up -> opens W shutter
+    assert gm3.room.doors[2u64] == .Open
+    dg_test_walk_door(mut gm3, .Left, 57u8)
+    dg_test_walk_door(mut gm3, .Up, 49u8)
+    assert is_dungeon_room_visited(gm3, 5u8, 58u8)
+    dg_test_scroll_to_room_before_autowalk(mut gm3, .Down, 57u8)
+    assert gm3.room.active_enemies > 0u8 // Real live M4 Blue Darknuts spawned automatically!
+    dg_test_step_n(mut gm3, 24u32, 0u32) // autowalk complete keeps non-entry r57.E closed!
+    assert gm3.player.autowalk_fp == 0i32
+    assert gm3.room.doors[3u64] == .Shutter
+    assert gm3.room_tiles[5u64 * 16u64 + 14u64] == TileKind.DoorShutter.to_u8()
+    dg_test_assert_door_blocked(mut gm3, .Right)
+    dungeon_on_room_enemies_cleared(mut gm3)
+    assert gm3.room.doors[3u64] == .Open
+    dg_test_walk_door(mut gm3, .Right, 58u8)
+
+    // 12. Iter 4 Regression Proof 4: Q1 L9 Tunnel r09 -> r29 (Zero Autowalk), Unvisited & Visited + 4 Red Wizzrobes!
+    let gm4 = GameState.new(414u32)
+    dg_test_start_slot(mut gm4, false)
+    gm4.session.triforce_mask = TRIFORCE_ALL_8_MASK
+    dungeon_enter(mut gm4, 9u8)
+    dg_test_step_n(mut gm4, 24u32, 0u32)
+    dg_test_walk_door(mut gm4, .Up, 51u8)
+    dg_test_walk_door(mut gm4, .Right, 52u8)
+    dg_test_walk_door(mut gm4, .Right, 53u8)
+    dg_test_walk_door(mut gm4, .Up, 45u8)
+    assert !is_dungeon_room_visited(gm4, 9u8, 37u8)
+    // Part A (r37 unvisited): r29.S MUST be .Shutter IMMEDIATELY upon exit_dungeon_basement!
+    let d_q1l9_09 = dungeon_room_desc(1u8, 9u8, 9u8)
+    enter_dungeon_basement(mut gm4, d_q1l9_09)
+    exit_dungeon_basement(mut gm4, 29u8)
+    assert gm4.flow.mode == .Dungeon && gm4.room.screen_id == 29u8 && gm4.player.autowalk_fp == 0i32
+    assert gm4.room.doors[1u64] == .Shutter
+    dg_test_assert_door_blocked(mut gm4, .Down)
+    // Part B (r37 visited + 4 Red Wizzrobes): r29.S MUST slam CLOSED on very first step_frame!
+    gm4.room.screen_id = 45u8
+    load_dungeon_room(mut gm4, 9u8, 45u8)
+    dg_test_walk_door(mut gm4, .Up, 37u8)
+    assert is_dungeon_room_visited(gm4, 9u8, 37u8)
+    enter_dungeon_basement(mut gm4, d_q1l9_09)
+    exit_dungeon_basement(mut gm4, 29u8)
+    assert gm4.room.screen_id == 29u8 && gm4.player.autowalk_fp == 0i32
+    gm4.room.active_enemies = 4u8
+    gm4.room.screen_initial_enemies = 4u8
+    let _ = gm4.step_frame(0u32) // step_dungeon -> dungeon_sync_enemy_shutters slams r29.S!
+    assert gm4.room.doors[1u64] == .Shutter
+    assert gm4.room_tiles[9u64 * 16u64 + 7u64] == TileKind.DoorShutter.to_u8()
+    dg_test_assert_door_blocked(mut gm4, .Down)
+    // Part C (Frame-0 BTN_DOWN right at threshold (120, 192) with ZERO neutral frames after enemy spawn!):
+    enter_dungeon_basement(mut gm4, d_q1l9_09)
+    exit_dungeon_basement(mut gm4, 29u8)
+    gm4.room.active_enemies = 4u8
+    gm4.room.screen_initial_enemies = 4u8
+    dg_test_assert_door_blocked(mut gm4, .Down)
+    assert gm4.room.doors[1u64] == .Shutter
+    assert !collides_terrain(gm4.room_tiles.view_of(), gm4.player.x_px(), gm4.player.y_px())
+
+    // 13. Iter 4 Regression Proof 5: Q2 L3 r42 -> unvisited r43 (0-Enemy M3 stays strictly .Shutter!)
+    let gm5 = GameState.new(415u32)
+    dg_test_start_slot(mut gm5, true)
+    gm5.session.keys = 1u8
+    dungeon_enter(mut gm5, 3u8)
+    dg_test_step_n(mut gm5, 24u32, 0u32)
+    dg_test_walk_door(mut gm5, .Up, 51u8)
+    dg_test_walk_door(mut gm5, .Right, 52u8)
+    assert dungeon_try_unlock_door(mut gm5, .Right)
+    dg_test_walk_door(mut gm5, .Right, 53u8)
+    // Take bidirectional tunnel r53 -> r35 via real basement ladders
+    gm5.player.set_pos_px(11i32 * 16i32, PLAYFIELD_Y_I32 + 3i32 * 16i32)
+    let _ = gm5.step_frame(0u32)
+    assert gm5.flow.mode == .Basement && gm5.dungeon.basement_kind == BASEMENT_KIND_TUNNEL_BIDIR
+    dg_test_step_n(mut gm5, 70u32, BTN_DOWN)
+    dg_test_step_n(mut gm5, 105u32, BTN_LEFT)
+    dg_test_step_n(mut gm5, 80u32, BTN_UP)
+    assert gm5.flow.mode == .Dungeon && gm5.room.screen_id == 35u8
+    dg_test_walk_door(mut gm5, .Left, 34u8)
+    dg_test_walk_door(mut gm5, .Down, 42u8)
+    assert !is_dungeon_room_visited(gm5, 3u8, 43u8)
+    assert gm5.room.active_enemies == 0u8
+    assert gm5.room.doors[3u64] == .Shutter // Zero forward open into unvisited PushBlockShutter r43!
+    dg_test_assert_door_blocked(mut gm5, .Right)
+    // Confirm clean escape back North via WalkThrough r42 -> r34 -> r35!
+    dg_test_walk_door(mut gm5, .Up, 34u8)
+    dg_test_walk_door(mut gm5, .Right, 35u8)
+}
+

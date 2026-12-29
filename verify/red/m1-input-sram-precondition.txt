@@ -1,0 +1,8 @@
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+query-v2 test scope=workspace
+zelda.core.sram_roundtrip_crc32_and_atomic_rejection (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in zelda_core:zelda.core.sram_roundtrip_crc32_and_atomic_rejection (zelda_core/tests/core_flow_tests.blood:368)
+
+  rerun: blood test zelda.core.sram_roundtrip_crc32_and_atomic_rejection --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+FAIL m1-input-sram-precondition check_failed

@@ -1,0 +1,1160 @@
+namespace zelda.core
+
+// =========================================================================
+// M4 All 7 Dungeon Bosses + Patra Circle/Elliptical + Ganon -> Zelda Ending
+// Features #31, #12; Edge Cases #5, #6, #21.
+// Zero-alloc, deterministic, caps: [], Blood v0.0.25 compliant.
+// =========================================================================
+
+// 16-step integer cosine/sine LUT (scale 16 -> compact 32 B .rodata) for Patra & Gleeok motion
+priv const TRIG16_COS: [i16; 16] = [
+    16i16, 15i16, 11i16, 6i16, 0i16, -6i16, -11i16, -15i16,
+    -16i16, -15i16, -11i16, -6i16, 0i16, 6i16, 11i16, 15i16,
+]
+priv const TRIG16_SIN: [i16; 16] = [
+    0i16, 6i16, 11i16, 15i16, 16i16, 15i16, 11i16, 6i16,
+    0i16, -6i16, -11i16, -15i16, -16i16, -15i16, -11i16, -6i16,
+]
+
+priv fn boss_alloc_slot(mut g: GameState, slot: EnemySlot) -> Option<u64> {
+    let n = g.enemies.len()
+    for i in 0u64..n {
+        if !g.enemies[i].active {
+            g.enemies[i] = slot
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn boss_fire_aimed(
+    mut g: GameState,
+    from_x: i32,
+    from_y: i32,
+    kind: ProjectileKind,
+    dmg: u8,
+    speed_fp: i32,
+) {
+    let dx = (g.player.x_px() + 8i32) - (from_x + 8i32)
+    let dy = (g.player.y_px() + 8i32) - (from_y + 8i32)
+    let adx = combat_abs_i32(dx)
+    let ady = combat_abs_i32(dy)
+    let denom = if adx > ady { adx } else { ady }
+    let safe_d = if denom < 1i32 { 1i32 } else { denom }
+    let vx = ((dx * speed_fp) / safe_d).to_i16()
+    let vy = ((dy * speed_fp) / safe_d).to_i16()
+    let proj = ProjectileSlot {
+        active: true
+        kind: kind
+        from_player: false
+        dir: direction_from_velocity(vx.to_i32(), vy.to_i32())
+        x_fp: from_x << FP_SHIFT
+        y_fp: from_y << FP_SHIFT
+        vx_fp: vx
+        vy_fp: vy
+        timer: 180u16
+        state: 0u8
+        damage: dmg
+        aux: 0u16
+        pad: PROJ_PAD_NONE
+    }
+    let _ = combat_spawn_projectile(mut g, proj)
+}
+
+/// Contact damage in half-hearts for each boss kind (Table E.3).
+pub fn boss_contact_damage(bk: BossKind) -> u8 {
+    match bk {
+        .Aquamentus => 2u8
+        .Dodongo => 2u8
+        .Manhandla => 2u8
+        .Gleeok2 | .Gleeok3 | .Gleeok4 => 2u8
+        .DigdoggerSingle | .DigdoggerTriple => 4u8
+        .GohmaRed | .GohmaBlue => 2u8
+        .PatraCircle | .PatraElliptical => 4u8
+        .Ganon => 8u8
+        .None => 0u8
+    }
+}
+
+/// Spawns any Dungeon Boss or Miniboss into g.enemies (pre-allocated pool, 0 heap allocs).
+pub fn spawn_dungeon_boss(mut g: GameState, bk: BossKind, is_boss_room: bool, dodongo_count: u8) {
+    let room_flag: u16 = if is_boss_room { EFLAG_IS_BOSS_ROOM } else { 0u16 }
+    match bk {
+        .Aquamentus => {
+            let _ = boss_alloc_slot(mut g, EnemySlot {
+                active: true
+                kind: .Boss
+                boss_kind: .Aquamentus
+                dir: .Left
+                x_fp: 180i32 << FP_SHIFT
+                y_fp: 132i32 << FP_SHIFT
+                hp: 6u8
+                state: ENEMY_STATE_SPAWNING
+                timer: ENEMY_SPAWN_PUFF_FRAMES
+                iframes: 0u8
+                stun_timer: 0u8
+                puff_timer: 0u8
+                drop_group: .X
+                aux0: 70i16 // fire cooldown
+                aux1: 1i16  // horizontal pace dir
+                flags: EFLAG_NO_KNOCKBACK | room_flag
+                sub_id: 0u8
+                kb_frames: 0u8
+                kb_dir: .Down
+                hit_flash: 0u8
+                home_x: 180i16
+                home_y: 132i16
+                aux2: 0i16
+                pad: 0u8
+            })
+            audio_trigger_sfx(mut g, .BossRoarDragon)
+        }
+        .Dodongo => {
+            let cnt = if dodongo_count >= 3u8 { 3u8 } else { 1u8 }
+            let xs: [i32; 3] = [120i32, 72i32, 168i32]
+            let ys: [i32; 3] = [120i32, 148i32, 148i32]
+            for k in 0u8..cnt {
+                let ki = k.to_u64()
+                let _ = boss_alloc_slot(mut g, EnemySlot {
+                    active: true
+                    kind: .Boss
+                    boss_kind: .Dodongo
+                    dir: if (k & 1u8) == 0u8 { .Down } else { .Left }
+                    x_fp: xs[ki] << FP_SHIFT
+                    y_fp: ys[ki] << FP_SHIFT
+                    hp: 2u8 // 2 swallowed bombs
+                    state: ENEMY_STATE_SPAWNING
+                    timer: ENEMY_SPAWN_PUFF_FRAMES
+                    iframes: 0u8
+                    stun_timer: 0u8
+                    puff_timer: 0u8
+                    drop_group: .X
+                    aux0: 40i16 // walk timer
+                    aux1: 0i16
+                    flags: EFLAG_NO_KNOCKBACK | room_flag
+                    sub_id: k
+                    kb_frames: 0u8
+                    kb_dir: .Down
+                    hit_flash: 0u8
+                    home_x: xs[ki].to_i16()
+                    home_y: ys[ki].to_i16()
+                    aux2: 0i16
+                    pad: 0u8
+                })
+            }
+            audio_trigger_sfx(mut g, .BossRoarDragon)
+        }
+        .Manhandla => {
+            let core_opt = boss_alloc_slot(mut g, EnemySlot {
+                active: true
+                kind: .Boss
+                boss_kind: .Manhandla
+                dir: .Right
+                x_fp: 120i32 << FP_SHIFT
+                y_fp: 136i32 << FP_SHIFT
+                hp: 1u8
+                state: ENEMY_STATE_SPAWNING
+                timer: ENEMY_SPAWN_PUFF_FRAMES
+                iframes: 0u8
+                stun_timer: 0u8
+                puff_timer: 0u8
+                drop_group: .X
+                aux0: 1i16 // vx sign
+                aux1: 1i16 // vy sign
+                flags: EFLAG_NO_KNOCKBACK | EFLAG_INVULNERABLE | EFLAG_NO_KILL_COUNT | room_flag
+                sub_id: 0u8
+                kb_frames: 0u8
+                kb_dir: .Down
+                hit_flash: 0u8
+                home_x: 120i16
+                home_y: 136i16
+                aux2: 0i16
+                pad: 0u8
+            })
+            if core_opt is .Some(core_idx) {
+                let offs_x: [i32; 4] = [0i32, 0i32, -14i32, 14i32]
+                let offs_y: [i32; 4] = [-14i32, 14i32, 0i32, 0i32]
+                for m in 0u8..4u8 {
+                    let mi = m.to_u64()
+                    let _ = boss_alloc_slot(mut g, EnemySlot {
+                        active: true
+                        kind: .Boss
+                        boss_kind: .Manhandla
+                        dir: match m { 0u8 => .Up, 1u8 => .Down, 2u8 => .Left, _ => .Right }
+                        x_fp: (120i32 + offs_x[mi]) << FP_SHIFT
+                        y_fp: (136i32 + offs_y[mi]) << FP_SHIFT
+                        hp: 4u8
+                        state: ENEMY_STATE_SPAWNING
+                        timer: ENEMY_SPAWN_PUFF_FRAMES
+                        iframes: 0u8
+                        stun_timer: 0u8
+                        puff_timer: 0u8
+                        drop_group: .X
+                        aux0: core_idx.to_i16()
+                        aux1: (60i16 + m.to_i16() * 20i16)
+                        flags: EFLAG_NO_KNOCKBACK | EFLAG_BOSS_PART | room_flag
+                        sub_id: m + 1u8
+                        kb_frames: 0u8
+                        kb_dir: .Down
+                        hit_flash: 0u8
+                        home_x: offs_x[mi].to_i16()
+                        home_y: offs_y[mi].to_i16()
+                        aux2: 0i16
+                        pad: 0u8
+                    })
+                }
+            }
+            audio_trigger_sfx(mut g, .BossRoarDragon)
+        }
+        .Gleeok2 | .Gleeok3 | .Gleeok4 => {
+            let heads: u8 = match bk {
+                .Gleeok2 => 2u8
+                .Gleeok3 => 3u8
+                _ => 4u8
+            }
+            let body_opt = boss_alloc_slot(mut g, EnemySlot {
+                active: true
+                kind: .Boss
+                boss_kind: bk
+                dir: .Down
+                x_fp: 118i32 << FP_SHIFT
+                y_fp: 102i32 << FP_SHIFT
+                hp: 1u8
+                state: ENEMY_STATE_SPAWNING
+                timer: ENEMY_SPAWN_PUFF_FRAMES
+                iframes: 0u8
+                stun_timer: 0u8
+                puff_timer: 0u8
+                drop_group: .X
+                aux0: heads.to_i16()
+                aux1: 0i16
+                flags: EFLAG_NO_KNOCKBACK | EFLAG_INVULNERABLE | EFLAG_NO_KILL_COUNT | room_flag
+                sub_id: 0u8
+                kb_frames: 0u8
+                kb_dir: .Down
+                hit_flash: 0u8
+                home_x: 118i16
+                home_y: 102i16
+                aux2: 0i16
+                pad: 0u8
+            })
+            if body_opt is .Some(body_idx) {
+                for h in 0u8..heads {
+                    // Disassembly authentic Gleeok HP: 10 HP first head + 6 HP per extra head (16 / 22 / 28 total)
+                    let head_hp: u8 = if h == 0u8 { 10u8 } else { 6u8 }
+                    let hx = 96i32 + h.to_i32() * 18i32
+                    let hy = 126i32 + ((h & 1u8).to_i32() * 6i32)
+                    let _ = boss_alloc_slot(mut g, EnemySlot {
+                        active: true
+                        kind: .Boss
+                        boss_kind: bk
+                        dir: .Down
+                        x_fp: hx << FP_SHIFT
+                        y_fp: hy << FP_SHIFT
+                        hp: head_hp
+                        state: ENEMY_STATE_SPAWNING
+                        timer: ENEMY_SPAWN_PUFF_FRAMES
+                        iframes: 0u8
+                        stun_timer: 0u8
+                        puff_timer: 0u8
+                        drop_group: .X
+                        aux0: body_idx.to_i16()
+                        aux1: (55i16 + h.to_i16() * 28i16) // fire timer
+                        flags: EFLAG_NO_KNOCKBACK | EFLAG_BOSS_PART | room_flag
+                        sub_id: h + 1u8
+                        kb_frames: 0u8
+                        kb_dir: .Down
+                        hit_flash: 0u8
+                        home_x: hx.to_i16()
+                        home_y: hy.to_i16()
+                        aux2: (h.to_i16() * 4i16) // sway phase
+                        pad: 0u8
+                    })
+                }
+            }
+            audio_trigger_sfx(mut g, .BossRoarDragon)
+        }
+        .DigdoggerSingle | .DigdoggerTriple => {
+            let _ = boss_alloc_slot(mut g, EnemySlot {
+                active: true
+                kind: .Boss
+                boss_kind: bk
+                dir: .Right
+                x_fp: 116i32 << FP_SHIFT
+                y_fp: 132i32 << FP_SHIFT
+                hp: 8u8
+                state: ENEMY_STATE_SPAWNING
+                timer: ENEMY_SPAWN_PUFF_FRAMES
+                iframes: 0u8
+                stun_timer: 0u8
+                puff_timer: 0u8
+                drop_group: .X
+                aux0: 1i16 // vx sign
+                aux1: 1i16 // vy sign
+                flags: EFLAG_NO_KNOCKBACK | EFLAG_INVULNERABLE | room_flag
+                sub_id: 0u8 // 0 = large unshrunk invulnerable form; >=1 = small vulnerable form
+                kb_frames: 0u8
+                kb_dir: .Down
+                hit_flash: 0u8
+                home_x: 116i16
+                home_y: 132i16
+                aux2: 0i16
+                pad: 0u8
+            })
+            audio_trigger_sfx(mut g, .BossRoarDigdogger)
+        }
+        .GohmaRed | .GohmaBlue => {
+            let hp: u8 = if bk is .GohmaRed { 2u8 } else { 6u8 }
+            let _ = boss_alloc_slot(mut g, EnemySlot {
+                active: true
+                kind: .Boss
+                boss_kind: bk
+                dir: .Down
+                x_fp: 116i32 << FP_SHIFT
+                y_fp: 112i32 << FP_SHIFT
+                hp: hp
+                state: ENEMY_STATE_SPAWNING
+                timer: ENEMY_SPAWN_PUFF_FRAMES
+                iframes: 0u8
+                stun_timer: 0u8
+                puff_timer: 0u8
+                drop_group: .X
+                aux0: 48i16 // eye cycle timer
+                aux1: 1i16  // horizontal strafe dir
+                flags: EFLAG_NO_KNOCKBACK | EFLAG_INVULNERABLE | room_flag
+                sub_id: 0u8 // 0 = eye closed, 1 = eye open
+                kb_frames: 0u8
+                kb_dir: .Down
+                hit_flash: 0u8
+                home_x: 116i16
+                home_y: 112i16
+                aux2: 40i16 // fire timer
+                pad: 0u8
+            })
+            audio_trigger_sfx(mut g, .BossRoarDragon)
+        }
+        .PatraCircle | .PatraElliptical => {
+            let core_opt = boss_alloc_slot(mut g, EnemySlot {
+                active: true
+                kind: .Boss
+                boss_kind: bk
+                dir: .Down
+                x_fp: 120i32 << FP_SHIFT
+                y_fp: 136i32 << FP_SHIFT
+                hp: 11u8
+                state: ENEMY_STATE_SPAWNING
+                timer: ENEMY_SPAWN_PUFF_FRAMES
+                iframes: 0u8
+                stun_timer: 0u8
+                puff_timer: 0u8
+                drop_group: .A
+                aux0: 0i16 // orbit angle tick
+                aux1: 1i16 // vx sign
+                flags: EFLAG_NO_KNOCKBACK | EFLAG_FLYING | EFLAG_INVULNERABLE | room_flag
+                sub_id: 0u8
+                kb_frames: 0u8
+                kb_dir: .Down
+                hit_flash: 0u8
+                home_x: 120i16
+                home_y: 136i16
+                aux2: 1i16 // vy sign
+                pad: 0u8
+            })
+            if core_opt is .Some(core_idx) {
+                for eye in 0u8..8u8 {
+                    let ang = (eye.to_u64() * 2u64) & 15u64
+                    let rx = (TRIG16_COS[ang].to_i32() * 24i32) / 16i32
+                    let ry = (TRIG16_SIN[ang].to_i32() * 24i32) / 16i32
+                    let _ = boss_alloc_slot(mut g, EnemySlot {
+                        active: true
+                        kind: .Boss
+                        boss_kind: bk
+                        dir: .Down
+                        x_fp: (120i32 + rx) << FP_SHIFT
+                        y_fp: (136i32 + ry) << FP_SHIFT
+                        hp: 6u8
+                        state: ENEMY_STATE_SPAWNING
+                        timer: ENEMY_SPAWN_PUFF_FRAMES
+                        iframes: 0u8
+                        stun_timer: 0u8
+                        puff_timer: 0u8
+                        drop_group: .X
+                        aux0: core_idx.to_i16()
+                        aux1: (eye.to_i16() * 2i16)
+                        flags: EFLAG_NO_KNOCKBACK | EFLAG_FLYING | EFLAG_BOSS_PART | room_flag
+                        sub_id: eye + 1u8
+                        kb_frames: 0u8
+                        kb_dir: .Down
+                        hit_flash: 0u8
+                        home_x: 120i16
+                        home_y: 136i16
+                        aux2: 0i16
+                        pad: 0u8
+                    })
+                }
+            }
+        }
+        .Ganon => {
+            let _ = boss_alloc_slot(mut g, EnemySlot {
+                active: true
+                kind: .Boss
+                boss_kind: .Ganon
+                dir: .Down
+                x_fp: 116i32 << FP_SHIFT
+                y_fp: 124i32 << FP_SHIFT
+                hp: GANON_MAX_HP
+                state: ENEMY_STATE_SPAWNING
+                timer: ENEMY_SPAWN_PUFF_FRAMES
+                iframes: 0u8
+                stun_timer: 0u8
+                puff_timer: 0u8
+                drop_group: .X
+                aux0: 0i16  // brief hit-reveal timer (0 = cloaked invisible)
+                aux1: 60i16 // teleport / fireball cooldown
+                flags: EFLAG_NO_KNOCKBACK | EFLAG_FLYING | EFLAG_IS_BOSS_ROOM
+                sub_id: 0u8
+                kb_frames: 0u8
+                kb_dir: .Down
+                hit_flash: 0u8
+                home_x: 116i16
+                home_y: 124i16
+                aux2: 0i16
+                pad: 0u8
+            })
+            audio_trigger_sfx(mut g, .BossRoarDragon)
+        }
+        .None => {}
+    }
+}
+
+/// Checks if an unexploded Bomb is in front of any active Dodongo so Dodongo swallows it (2 = kill!).
+pub fn boss_try_dodongo_swallow_bomb(mut g: GameState, bomb_proj_idx: u64) -> bool {
+    if bomb_proj_idx >= g.projectiles.len() || !g.projectiles[bomb_proj_idx].active {
+        return false
+    }
+    let bx = g.projectiles[bomb_proj_idx].x_fp >> FP_SHIFT
+    let by = g.projectiles[bomb_proj_idx].y_fp >> FP_SHIFT
+    let en = g.enemies.len()
+
+    for i in 0u64..en {
+        let e = g.enemies[i]
+        if !e.active || !(e.kind is .Boss) || !(e.boss_kind is .Dodongo) {
+            continue
+        }
+        if e.state == ENEMY_STATE_DYING || e.state == ENEMY_STATE_SPAWNING || e.state == ENEMY_STATE_STUNNED {
+            continue
+        }
+        if e.iframes > 0u8 {
+            continue
+        }
+        let ex = e.x_fp >> FP_SHIFT
+        let ey = e.y_fp >> FP_SHIFT
+        // Mouth / front swallow zone (covers overlapping front & 20px ahead in facing direction)
+        let mx = ex + e.dir.dx() * 14i32
+        let my = ey + e.dir.dy() * 14i32
+        let in_mouth = combat_aabb_overlap(bx, by, bx + 15i32, by + 15i32, mx - 8i32, my - 8i32, mx + 23i32, my + 23i32)
+            || combat_aabb_overlap(bx, by, bx + 15i32, by + 15i32, ex, ey, ex + 23i32, ey + 23i32)
+        if !in_mouth {
+            continue
+        }
+
+        // Swallowed live Bomb!
+        audio_trigger_sfx(mut g, .BombExplode)
+        g.enemies[i].flags |= EFLAG_KILLED_BY_BOMB
+        g.enemies[i].flags &= ~EFLAG_DODONGO_SMOKED
+        g.enemies[i].hit_flash = 16u8
+        g.enemies[i].iframes = 16u8
+        if g.enemies[i].hp <= 1u8 {
+            drops_begin_enemy_death_puff(mut g, i)
+        } else {
+            g.enemies[i].hp -= 1u8
+            g.enemies[i].stun_timer = 32u8
+        }
+        return true
+    }
+    false
+}
+
+/// Dungeon Recorder hook: shrinks/splits active DigdoggerSingle/Triple; STRICT NO-OP on Pols Voice (Edge Case #1)!
+pub fn boss_on_recorder_played(mut g: GameState) -> bool {
+    let en = g.enemies.len()
+    let shrunk_any = false
+    for i in 0u64..en {
+        let e = g.enemies[i]
+        if !e.active || !(e.kind is .Boss) || e.state == ENEMY_STATE_DYING {
+            continue
+        }
+        if (e.boss_kind is .DigdoggerSingle | .DigdoggerTriple) && e.sub_id == 0u8 {
+            let is_triple = e.boss_kind is .DigdoggerTriple
+            let room_flag = e.flags & EFLAG_IS_BOSS_ROOM
+            let ex = e.x_fp >> FP_SHIFT
+            let ey = e.y_fp >> FP_SHIFT
+            g.enemies[i].sub_id = 1u8
+            g.enemies[i].hp = 8u8
+            g.enemies[i].state = ENEMY_STATE_ACTIVE
+            g.enemies[i].flags &= ~EFLAG_INVULNERABLE
+            g.enemies[i].hit_flash = 16u8
+            g.enemies[i].iframes = 0u8
+
+            if is_triple {
+                let offs_x: [i32; 2] = [-24i32, 24i32]
+                let offs_y: [i32; 2] = [16i32, -16i32]
+                for k in 0u8..2u8 {
+                    let ki = k.to_u64()
+                    let nx = combat_clamp_i32(ex + offs_x[ki], DUNGEON_INNER_X0 + 8i32, DUNGEON_INNER_X1 - 24i32)
+                    let ny = combat_clamp_i32(ey + offs_y[ki], DUNGEON_INNER_Y0 + 8i32, DUNGEON_INNER_Y1 - 24i32)
+                    let _ = boss_alloc_slot(mut g, EnemySlot {
+                        active: true
+                        kind: .Boss
+                        boss_kind: .DigdoggerTriple
+                        dir: if k == 0u8 { .Left } else { .Right }
+                        x_fp: nx << FP_SHIFT
+                        y_fp: ny << FP_SHIFT
+                        hp: 8u8
+                        state: ENEMY_STATE_ACTIVE
+                        timer: 0u16
+                        iframes: 0u8
+                        stun_timer: 0u8
+                        puff_timer: 0u8
+                        drop_group: .X
+                        aux0: if k == 0u8 { -1i16 } else { 1i16 }
+                        aux1: if k == 0u8 { 1i16 } else { -1i16 }
+                        flags: EFLAG_NO_KNOCKBACK | room_flag
+                        sub_id: k + 2u8
+                        kb_frames: 0u8
+                        kb_dir: .Down
+                        hit_flash: 16u8
+                        home_x: nx.to_i16()
+                        home_y: ny.to_i16()
+                        aux2: 0i16
+                        pad: 0u8
+                    })
+                }
+            }
+            shrunk_any = true
+        }
+    }
+    if shrunk_any {
+        let live = recount_active_enemies(mut g)
+        if live > g.room.screen_initial_enemies {
+            g.room.screen_initial_enemies = live
+        }
+        audio_trigger_sfx(mut g, .BossRoarDigdogger)
+    }
+    shrunk_any
+}
+
+priv fn boss_ganon_teleport(mut g: GameState, idx: u64) {
+    let r = rng_next_u32(mut g)
+    let tx = 48i32 + ((r % 144u32).to_i32())
+    let ty = 104i32 + (((r >> 8u32) % 72u32).to_i32())
+    g.enemies[idx].x_fp = tx << FP_SHIFT
+    g.enemies[idx].y_fp = ty << FP_SHIFT
+}
+
+/// Authoritative boss damage & phase handler called exclusively by combat_damage_enemy.
+pub fn boss_handle_damage(
+    mut g: GameState,
+    slot_idx: u64,
+    raw_dmg: u8,
+    source: DamageSource,
+    _hit_dir: Direction,
+) -> bool {
+    let e = g.enemies[slot_idx]
+    match e.boss_kind {
+        .Aquamentus => {
+            if source is .CandleFlame | .Boomerang {
+                audio_trigger_sfx(mut g, .ShieldDeflect)
+                return false
+            }
+            if raw_dmg == 0u8 {
+                return false
+            }
+            if source is .BombBlast {
+                g.enemies[slot_idx].flags |= EFLAG_KILLED_BY_BOMB
+            } else {
+                g.enemies[slot_idx].flags &= ~EFLAG_KILLED_BY_BOMB
+            }
+            if raw_dmg >= e.hp {
+                drops_begin_enemy_death_puff(mut g, slot_idx)
+            } else {
+                g.enemies[slot_idx].hp = e.hp - raw_dmg
+                g.enemies[slot_idx].iframes = ENEMY_HIT_IFRAMES
+                g.enemies[slot_idx].hit_flash = ENEMY_HIT_IFRAMES
+                audio_trigger_sfx(mut g, .EnemyHit)
+            }
+            true
+        }
+        .Dodongo => {
+            if source is .BombBlast {
+                // Already smoke-stunned by this blast -> ignore repeat lingering frames
+                if e.state == ENEMY_STATE_STUNNED && (e.flags & EFLAG_DODONGO_SMOKED) != 0u16 {
+                    return false
+                }
+                // Smoke-stun Dodongo for 120f -> 1 melee sword stab kills & guarantees 4-Bomb drop!
+                g.enemies[slot_idx].state = ENEMY_STATE_STUNNED
+                g.enemies[slot_idx].stun_timer = DODONGO_SMOKE_STUN_FRAMES
+                g.enemies[slot_idx].flags |= EFLAG_DODONGO_SMOKED
+                g.enemies[slot_idx].iframes = ENEMY_HIT_IFRAMES
+                g.enemies[slot_idx].hit_flash = 16u8
+                audio_trigger_sfx(mut g, .EnemyHit)
+                return true
+            }
+            if (source is .MeleeSword) && (e.flags & EFLAG_DODONGO_SMOKED) != 0u16 && e.stun_timer > 0u8 {
+                // Edge Case #5: 1 melee sword stab kills smoke-stunned Dodongo & forces 4-Bomb drop!
+                g.enemies[slot_idx].flags |= EFLAG_DODONGO_SMOKE_KILL
+                drops_begin_enemy_death_puff(mut g, slot_idx)
+                return true
+            }
+            audio_trigger_sfx(mut g, .ShieldDeflect)
+            false
+        }
+        .Manhandla => {
+            if e.sub_id == 0u8 || (e.flags & EFLAG_INVULNERABLE) != 0u16 {
+                audio_trigger_sfx(mut g, .ShieldDeflect)
+                return false
+            }
+            if source is .Boomerang {
+                audio_trigger_sfx(mut g, .ShieldDeflect)
+                return false
+            }
+            if raw_dmg == 0u8 {
+                return false
+            }
+            if source is .BombBlast {
+                g.enemies[slot_idx].flags |= EFLAG_KILLED_BY_BOMB
+            } else {
+                g.enemies[slot_idx].flags &= ~EFLAG_KILLED_BY_BOMB
+            }
+            if raw_dmg >= e.hp {
+                let core_idx = e.aux0.to_u64()
+                drops_begin_enemy_death_puff(mut g, slot_idx)
+                // If all 4 mouths are now dead/dying, kill Manhandla core too!
+                let live_mouths: u8 = 0u8
+                let en = g.enemies.len()
+                for j in 0u64..en {
+                    let m = g.enemies[j]
+                    if m.active && (m.kind is .Boss) && (m.boss_kind is .Manhandla)
+                        && m.sub_id >= 1u8 && m.state != ENEMY_STATE_DYING && m.aux0 == e.aux0
+                    {
+                        live_mouths += 1u8
+                    }
+                }
+                if live_mouths == 0u8 && core_idx < en && g.enemies[core_idx].active {
+                    drops_begin_enemy_death_puff(mut g, core_idx)
+                }
+            } else {
+                g.enemies[slot_idx].hp = e.hp - raw_dmg
+                g.enemies[slot_idx].iframes = ENEMY_HIT_IFRAMES
+                g.enemies[slot_idx].hit_flash = ENEMY_HIT_IFRAMES
+                audio_trigger_sfx(mut g, .EnemyHit)
+            }
+            true
+        }
+        .Gleeok2 | .Gleeok3 | .Gleeok4 => {
+            if e.sub_id == 0u8 || (e.flags & (EFLAG_INVULNERABLE | EFLAG_GLEEOK_SEVERED)) != 0u16 {
+                audio_trigger_sfx(mut g, .ShieldDeflect)
+                return false
+            }
+            if source is .Boomerang {
+                audio_trigger_sfx(mut g, .ShieldDeflect)
+                return false
+            }
+            if raw_dmg == 0u8 {
+                return false
+            }
+            if source is .BombBlast {
+                g.enemies[slot_idx].flags |= EFLAG_KILLED_BY_BOMB
+            } else {
+                g.enemies[slot_idx].flags &= ~EFLAG_KILLED_BY_BOMB
+            }
+            if raw_dmg >= e.hp {
+                // Sever this head into an invincible flying head!
+                g.enemies[slot_idx].hp = 1u8
+                g.enemies[slot_idx].flags |= EFLAG_GLEEOK_SEVERED | EFLAG_INVULNERABLE | EFLAG_FLYING
+                g.enemies[slot_idx].iframes = ENEMY_HIT_IFRAMES
+                g.enemies[slot_idx].hit_flash = 16u8
+                g.enemies[slot_idx].aux2 = 1i16
+                audio_trigger_sfx(mut g, .EnemyKill)
+                let _ = recount_active_enemies(mut g)
+
+                // Check if ANY attached head remains on this Gleeok body
+                let body_idx = e.aux0.to_u64()
+                let attached: u8 = 0u8
+                let en = g.enemies.len()
+                for j in 0u64..en {
+                    let h = g.enemies[j]
+                    if h.active && (h.kind is .Boss) && h.boss_kind == e.boss_kind
+                        && h.sub_id >= 1u8 && h.aux0 == e.aux0
+                        && h.state != ENEMY_STATE_DYING
+                        && (h.flags & EFLAG_GLEEOK_SEVERED) == 0u16
+                    {
+                        attached += 1u8
+                    }
+                }
+                if attached == 0u8 {
+                    // All attached heads severed -> Gleeok defeated! Count exactly 1 kill on final head `slot_idx`,
+                    // clear EFLAG_GLEEOK_SEVERED on `slot_idx`, and tag previously-severed heads EFLAG_NO_KILL_COUNT!
+                    g.enemies[slot_idx].flags &= ~EFLAG_GLEEOK_SEVERED
+                    for j in 0u64..en {
+                        let h = g.enemies[j]
+                        if h.active && (h.kind is .Boss) && h.boss_kind == e.boss_kind
+                            && (j == body_idx || h.aux0 == e.aux0)
+                            && h.state != ENEMY_STATE_DYING
+                        {
+                            if j != slot_idx && j != body_idx {
+                                g.enemies[j].flags |= EFLAG_NO_KILL_COUNT
+                            }
+                            drops_begin_enemy_death_puff(mut g, j)
+                        }
+                    }
+                }
+            } else {
+                g.enemies[slot_idx].hp = e.hp - raw_dmg
+                g.enemies[slot_idx].iframes = ENEMY_HIT_IFRAMES
+                g.enemies[slot_idx].hit_flash = ENEMY_HIT_IFRAMES
+                audio_trigger_sfx(mut g, .EnemyHit)
+            }
+            true
+        }
+        .DigdoggerSingle | .DigdoggerTriple => {
+            if e.sub_id == 0u8 || (e.flags & EFLAG_INVULNERABLE) != 0u16 {
+                audio_trigger_sfx(mut g, .ShieldDeflect)
+                return false
+            }
+            if source is .Boomerang {
+                audio_trigger_sfx(mut g, .ShieldDeflect)
+                return false
+            }
+            if raw_dmg == 0u8 {
+                return false
+            }
+            if source is .BombBlast {
+                g.enemies[slot_idx].flags |= EFLAG_KILLED_BY_BOMB
+            } else {
+                g.enemies[slot_idx].flags &= ~EFLAG_KILLED_BY_BOMB
+            }
+            if raw_dmg >= e.hp {
+                drops_begin_enemy_death_puff(mut g, slot_idx)
+            } else {
+                g.enemies[slot_idx].hp = e.hp - raw_dmg
+                g.enemies[slot_idx].iframes = ENEMY_HIT_IFRAMES
+                g.enemies[slot_idx].hit_flash = ENEMY_HIT_IFRAMES
+                audio_trigger_sfx(mut g, .EnemyHit)
+            }
+            true
+        }
+        .GohmaRed | .GohmaBlue => {
+            // Edge Case #21: ONLY Arrows into OPEN eye damage Gohma!
+            if e.sub_id == 0u8 || (e.flags & EFLAG_INVULNERABLE) != 0u16 || !(source is .Arrow | .SilverArrow) {
+                audio_trigger_sfx(mut g, .ShieldDeflect)
+                return false
+            }
+            g.enemies[slot_idx].flags &= ~EFLAG_KILLED_BY_BOMB
+            if raw_dmg >= e.hp {
+                drops_begin_enemy_death_puff(mut g, slot_idx)
+            } else {
+                g.enemies[slot_idx].hp = e.hp - raw_dmg
+                g.enemies[slot_idx].iframes = ENEMY_HIT_IFRAMES
+                g.enemies[slot_idx].hit_flash = ENEMY_HIT_IFRAMES
+                audio_trigger_sfx(mut g, .EnemyHit)
+            }
+            true
+        }
+        .PatraCircle | .PatraElliptical => {
+            if (e.flags & EFLAG_INVULNERABLE) != 0u16 || (source is .Boomerang) {
+                audio_trigger_sfx(mut g, .ShieldDeflect)
+                return false
+            }
+            if raw_dmg == 0u8 {
+                return false
+            }
+            if source is .BombBlast {
+                g.enemies[slot_idx].flags |= EFLAG_KILLED_BY_BOMB
+            } else {
+                g.enemies[slot_idx].flags &= ~EFLAG_KILLED_BY_BOMB
+            }
+            if raw_dmg >= e.hp {
+                drops_begin_enemy_death_puff(mut g, slot_idx)
+                // If an orbiting eye died, check whether Patra's core is now exposed!
+                if e.sub_id >= 1u8 {
+                    let core_idx = e.aux0.to_u64()
+                    let live_eyes: u8 = 0u8
+                    let en = g.enemies.len()
+                    for j in 0u64..en {
+                        let o = g.enemies[j]
+                        if o.active && (o.kind is .Boss) && o.boss_kind == e.boss_kind
+                            && o.sub_id >= 1u8 && o.aux0 == e.aux0 && o.state != ENEMY_STATE_DYING
+                        {
+                            live_eyes += 1u8
+                        }
+                    }
+                    if live_eyes == 0u8 && core_idx < en && g.enemies[core_idx].active {
+                        g.enemies[core_idx].flags &= ~EFLAG_INVULNERABLE
+                    }
+                }
+            } else {
+                g.enemies[slot_idx].hp = e.hp - raw_dmg
+                g.enemies[slot_idx].iframes = ENEMY_HIT_IFRAMES
+                g.enemies[slot_idx].hit_flash = ENEMY_HIT_IFRAMES
+                audio_trigger_sfx(mut g, .EnemyHit)
+            }
+            true
+        }
+        .Ganon => {
+            // Edge Case #6:
+            // - While cloaked: ONLY MeleeSword deals damage (all beams/arrows/bombs/rod/candle = 0 dmg)!
+            // - After 15 melee sword dmg: turns brown/red STUNNED for 180f -> ONLY SilverArrow kills!
+            if e.state == ENEMY_STATE_STUNNED {
+                if source is .SilverArrow {
+                    g.enemies[slot_idx].flags &= ~EFLAG_GANON_STUNNED
+                    drops_begin_enemy_death_puff(mut g, slot_idx)
+                    return true
+                }
+                audio_trigger_sfx(mut g, .ShieldDeflect)
+                return false
+            }
+            if !(source is .MeleeSword) || raw_dmg == 0u8 {
+                audio_trigger_sfx(mut g, .ShieldDeflect)
+                return false
+            }
+            if raw_dmg >= e.hp {
+                // Enter brown/red visible STUNNED phase waiting for Silver Arrow!
+                g.enemies[slot_idx].hp = 1u8
+                g.enemies[slot_idx].state = ENEMY_STATE_STUNNED
+                g.enemies[slot_idx].flags |= EFLAG_GANON_STUNNED
+                g.enemies[slot_idx].timer = GANON_STUN_FRAMES
+                g.enemies[slot_idx].iframes = 0u8
+                g.enemies[slot_idx].hit_flash = 20u8
+                g.enemies[slot_idx].aux0 = GANON_STUN_FRAMES.to_i16()
+                audio_trigger_sfx(mut g, .BossRoarDragon)
+            } else {
+                g.enemies[slot_idx].hp = e.hp - raw_dmg
+                g.enemies[slot_idx].iframes = ENEMY_HIT_IFRAMES
+                g.enemies[slot_idx].hit_flash = 16u8
+                g.enemies[slot_idx].aux0 = 24i16 // briefly flashes visible on sword hit
+                audio_trigger_sfx(mut g, .EnemyHit)
+                boss_ganon_teleport(mut g, slot_idx)
+            }
+            true
+        }
+        .None => false
+    }
+}
+
+/// Steps AI & projectile firing for a single active boss slot (skipped while Clock frozen).
+pub fn step_boss_ai(mut g: GameState, idx: u64) {
+    let e = g.enemies[idx]
+    match e.boss_kind {
+        .Aquamentus => {
+            // Pace gently on right side of arena, firing 3-way Magical-Shield-blockable EnemyFireball
+            let vx = e.aux1.to_i32() * 96i32
+            let nx_fp = e.x_fp + vx
+            let nx = nx_fp >> FP_SHIFT
+            if nx < 152i32 {
+                g.enemies[idx].aux1 = 1i16
+            } else if nx > 196i32 {
+                g.enemies[idx].aux1 = -1i16
+            } else {
+                g.enemies[idx].x_fp = nx_fp
+            }
+            let bob_y = 132i32 + (TRIG16_SIN[((g.frame_count >> 3u64) & 15u64)].to_i32() * 14i32) / 16i32
+            g.enemies[idx].y_fp = bob_y << FP_SHIFT
+
+            if g.enemies[idx].aux0 > 0i16 {
+                g.enemies[idx].aux0 -= 1i16
+            } else {
+                g.enemies[idx].aux0 = 96i16
+                audio_trigger_sfx(mut g, .BossRoarDragon)
+                let ex = g.enemies[idx].x_fp >> FP_SHIFT
+                let ey = g.enemies[idx].y_fp >> FP_SHIFT
+                let spreads: [i16; 3] = [-160i16, 0i16, 160i16]
+                for k in 0u64..3u64 {
+                    let fb = ProjectileSlot {
+                        active: true
+                        kind: .EnemyFireball
+                        from_player: false
+                        dir: .Left
+                        x_fp: ex << FP_SHIFT
+                        y_fp: (ey + 4i32) << FP_SHIFT
+                        vx_fp: -512i16
+                        vy_fp: spreads[k]
+                        timer: 140u16
+                        state: 0u8
+                        damage: 1u8
+                        aux: 0u16
+                        pad: PROJ_PAD_NONE
+                    }
+                    let _ = combat_spawn_projectile(mut g, fb)
+                }
+            }
+        }
+        .Dodongo => {
+            if e.state == ENEMY_STATE_STUNNED {
+                if g.enemies[idx].stun_timer > 1u8 {
+                    g.enemies[idx].stun_timer -= 1u8
+                } else {
+                    g.enemies[idx].stun_timer = 0u8
+                    g.enemies[idx].state = ENEMY_STATE_ACTIVE
+                    g.enemies[idx].flags &= ~EFLAG_DODONGO_SMOKED
+                }
+                return
+            }
+            if g.enemies[idx].stun_timer > 0u8 {
+                g.enemies[idx].stun_timer -= 1u8
+                return
+            }
+            // Patrol room cardinally
+            let spd = 192i32
+            let nx_fp = e.x_fp + e.dir.dx() * spd
+            let ny_fp = e.y_fp + e.dir.dy() * spd
+            let blocked = collides_terrain_for_enemy(g, nx_fp >> FP_SHIFT, ny_fp >> FP_SHIFT, false)
+            if blocked || g.enemies[idx].aux0 <= 0i16 {
+                let r = (rng_next_u32(mut g) & 3u32).to_u8()
+                g.enemies[idx].dir = match Direction.from_u8(r) { .Some(d) => d, .None => .Down }
+                g.enemies[idx].aux0 = 45i16
+            } else {
+                g.enemies[idx].x_fp = nx_fp
+                g.enemies[idx].y_fp = ny_fp
+                g.enemies[idx].aux0 -= 1i16
+            }
+        }
+        .Manhandla => {
+            if e.sub_id == 0u8 {
+                // Core: count living mouths to scale speed!
+                let live_mouths: u8 = 0u8
+                let en = g.enemies.len()
+                for j in 0u64..en {
+                    let m = g.enemies[j]
+                    if m.active && (m.kind is .Boss) && (m.boss_kind is .Manhandla)
+                        && m.sub_id >= 1u8 && m.aux0 == idx.to_i16() && m.state != ENEMY_STATE_DYING
+                    {
+                        live_mouths += 1u8
+                    }
+                }
+                let spd: i32 = match live_mouths {
+                    4u8 => 192i32
+                    3u8 => 320i32
+                    2u8 => 448i32
+                    _ => 640i32
+                }
+                let nx_fp = e.x_fp + e.aux0.to_i32() * spd
+                let ny_fp = e.y_fp + e.aux1.to_i32() * spd
+                let nx = nx_fp >> FP_SHIFT
+                let ny = ny_fp >> FP_SHIFT
+                if nx < 48i32 || nx > 192i32 {
+                    g.enemies[idx].aux0 = -e.aux0
+                } else {
+                    g.enemies[idx].x_fp = nx_fp
+                }
+                if ny < 110i32 || ny > 176i32 {
+                    g.enemies[idx].aux1 = -e.aux1
+                } else {
+                    g.enemies[idx].y_fp = ny_fp
+                }
+            } else {
+                // Mouth rides core position and shoots BossFireballUnblockable
+                let core_idx = e.aux0.to_u64()
+                if core_idx < g.enemies.len() && g.enemies[core_idx].active {
+                    g.enemies[idx].x_fp = g.enemies[core_idx].x_fp + (e.home_x.to_i32() << FP_SHIFT)
+                    g.enemies[idx].y_fp = g.enemies[core_idx].y_fp + (e.home_y.to_i32() << FP_SHIFT)
+                }
+                if g.enemies[idx].aux1 > 0i16 {
+                    g.enemies[idx].aux1 -= 1i16
+                } else {
+                    g.enemies[idx].aux1 = 90i16
+                    boss_fire_aimed(
+                        mut g,
+                        g.enemies[idx].x_fp >> FP_SHIFT,
+                        g.enemies[idx].y_fp >> FP_SHIFT,
+                        .BossFireballUnblockable,
+                        1u8,
+                        512i32,
+                    )
+                }
+            }
+        }
+        .Gleeok2 | .Gleeok3 | .Gleeok4 => {
+            if e.sub_id == 0u8 {
+                return // Anchored dragon body
+            }
+            if (e.flags & EFLAG_GLEEOK_SEVERED) != 0u16 {
+                // Severed invincible flying head bounces freely & shoots BossFireballUnblockable
+                let vx = if (e.aux2 & 1i16) != 0i16 { 320i32 } else { -320i32 }
+                let vy = if (e.aux2 & 2i16) != 0i16 { 256i32 } else { -256i32 }
+                let nx_fp = e.x_fp + vx
+                let ny_fp = e.y_fp + vy
+                let nx = nx_fp >> FP_SHIFT
+                let ny = ny_fp >> FP_SHIFT
+                if nx < DUNGEON_INNER_X0 + 4i32 || nx > DUNGEON_INNER_X1 - 20i32 {
+                    g.enemies[idx].aux2 ^= 1i16
+                } else {
+                    g.enemies[idx].x_fp = nx_fp
+                }
+                if ny < DUNGEON_INNER_Y0 + 4i32 || ny > DUNGEON_INNER_Y1 - 20i32 {
+                    g.enemies[idx].aux2 ^= 2i16
+                } else {
+                    g.enemies[idx].y_fp = ny_fp
+                }
+            } else {
+                // Attached swaying head
+                let phase = (((g.frame_count >> 3u64).to_i32() + e.aux2.to_i32()) & 15i32).to_u64()
+                let ox = (TRIG16_COS[phase].to_i32() * 14i32) / 16i32
+                let oy = (TRIG16_SIN[phase].to_i32() * 8i32) / 16i32
+                g.enemies[idx].x_fp = (e.home_x.to_i32() + ox) << FP_SHIFT
+                g.enemies[idx].y_fp = (e.home_y.to_i32() + oy) << FP_SHIFT
+            }
+
+            if g.enemies[idx].aux1 > 0i16 {
+                g.enemies[idx].aux1 -= 1i16
+            } else {
+                g.enemies[idx].aux1 = 84i16
+                if combat_count_projectiles(g, .BossFireballUnblockable) == 0u8 {
+                    boss_fire_aimed(
+                        mut g,
+                        g.enemies[idx].x_fp >> FP_SHIFT,
+                        g.enemies[idx].y_fp >> FP_SHIFT,
+                        .BossFireballUnblockable,
+                        2u8,
+                        512i32,
+                    )
+                }
+            }
+        }
+        .DigdoggerSingle | .DigdoggerTriple => {
+            let spd: i32 = if e.sub_id == 0u8 { 224i32 } else { 384i32 }
+            let nx_fp = e.x_fp + e.aux0.to_i32() * spd
+            let ny_fp = e.y_fp + e.aux1.to_i32() * spd
+            let nx = nx_fp >> FP_SHIFT
+            let ny = ny_fp >> FP_SHIFT
+            if nx < DUNGEON_INNER_X0 + 8i32 || nx > DUNGEON_INNER_X1 - 28i32 {
+                g.enemies[idx].aux0 = -e.aux0
+            } else {
+                g.enemies[idx].x_fp = nx_fp
+            }
+            if ny < DUNGEON_INNER_Y0 + 8i32 || ny > DUNGEON_INNER_Y1 - 28i32 {
+                g.enemies[idx].aux1 = -e.aux1
+            } else {
+                g.enemies[idx].y_fp = ny_fp
+            }
+        }
+        .GohmaRed | .GohmaBlue => {
+            // Horizontal strafe + eye Closed <-> Open cycle (48f closed / 48f open)
+            let spd: i32 = if e.boss_kind is .GohmaBlue { 320i32 } else { 224i32 }
+            let nx_fp = e.x_fp + e.aux1.to_i32() * spd
+            let nx = nx_fp >> FP_SHIFT
+            if nx < 44i32 {
+                g.enemies[idx].aux1 = 1i16
+            } else if nx > 188i32 {
+                g.enemies[idx].aux1 = -1i16
+            } else {
+                g.enemies[idx].x_fp = nx_fp
+            }
+            if g.enemies[idx].aux0 > 0i16 {
+                g.enemies[idx].aux0 -= 1i16
+            } else {
+                g.enemies[idx].aux0 = 48i16
+                if g.enemies[idx].sub_id == 0u8 {
+                    // Open eye -> vulnerable to Arrows!
+                    g.enemies[idx].sub_id = 1u8
+                    g.enemies[idx].state = ENEMY_STATE_SPECIAL
+                    g.enemies[idx].flags &= ~EFLAG_INVULNERABLE
+                } else {
+                    // Close eye -> invulnerable!
+                    g.enemies[idx].sub_id = 0u8
+                    g.enemies[idx].state = ENEMY_STATE_ACTIVE
+                    g.enemies[idx].flags |= EFLAG_INVULNERABLE
+                }
+            }
+            if g.enemies[idx].aux2 > 0i16 {
+                g.enemies[idx].aux2 -= 1i16
+            } else if g.enemies[idx].sub_id == 1u8 {
+                g.enemies[idx].aux2 = 64i16
+                boss_fire_aimed(
+                    mut g,
+                    g.enemies[idx].x_fp >> FP_SHIFT,
+                    g.enemies[idx].y_fp >> FP_SHIFT,
+                    .BossFireballUnblockable,
+                    2u8,
+                    512i32,
+                )
+            }
+        }
+        .PatraCircle | .PatraElliptical => {
+            if e.sub_id == 0u8 {
+                // Core drifts smoothly and advances orbit angle
+                g.enemies[idx].aux0 = (e.aux0 + 1i16) & 255i16
+                let nx_fp = e.x_fp + e.aux1.to_i32() * 128i32
+                let ny_fp = e.y_fp + e.aux2.to_i32() * 96i32
+                let nx = nx_fp >> FP_SHIFT
+                let ny = ny_fp >> FP_SHIFT
+                if nx < 68i32 || nx > 172i32 {
+                    g.enemies[idx].aux1 = -e.aux1
+                } else {
+                    g.enemies[idx].x_fp = nx_fp
+                }
+                if ny < 118i32 || ny > 164i32 {
+                    g.enemies[idx].aux2 = -e.aux2
+                } else {
+                    g.enemies[idx].y_fp = ny_fp
+                }
+            } else {
+                // Orbiting eye around core (Circle vs Elliptical expansion/contraction)
+                let core_idx = e.aux0.to_u64()
+                if core_idx < g.enemies.len() && g.enemies[core_idx].active {
+                    let core = g.enemies[core_idx]
+                    let tick = core.aux0.to_i32()
+                    let ang = (((tick >> 2i32) + e.aux1.to_i32()) & 15i32).to_u64()
+                    let expand = (tick & 128i32) != 0i32
+                    let (rx_base, ry_base): (i32, i32) = if e.boss_kind is .PatraElliptical {
+                        if expand { (44i32, 20i32) } else { (28i32, 14i32) }
+                    } else {
+                        if expand { (36i32, 36i32) } else { (22i32, 22i32) }
+                    }
+                    let ox = (TRIG16_COS[ang].to_i32() * rx_base) / 16i32
+                    let oy = (TRIG16_SIN[ang].to_i32() * ry_base) / 16i32
+                    let cx = combat_clamp_i32((core.x_fp >> FP_SHIFT) + ox, DUNGEON_INNER_X0, DUNGEON_INNER_X1 - 16i32)
+                    let cy = combat_clamp_i32((core.y_fp >> FP_SHIFT) + oy, DUNGEON_INNER_Y0, DUNGEON_INNER_Y1 - 16i32)
+                    g.enemies[idx].x_fp = cx << FP_SHIFT
+                    g.enemies[idx].y_fp = cy << FP_SHIFT
+                }
+            }
+        }
+        .Ganon => {
+            if e.state == ENEMY_STATE_STUNNED {
+                // Brown/red visible stun window -> recovers & cloaks if Silver Arrow not fired in time!
+                if g.enemies[idx].timer > 1u16 {
+                    g.enemies[idx].timer -= 1u16
+                    g.enemies[idx].aux0 = g.enemies[idx].timer.to_i16()
+                } else {
+                    g.enemies[idx].state = ENEMY_STATE_SPECIAL
+                    g.enemies[idx].flags &= ~EFLAG_GANON_STUNNED
+                    g.enemies[idx].hp = GANON_RECOVER_HP
+                    g.enemies[idx].aux0 = 0i16
+                    g.enemies[idx].aux1 = 48i16
+                    boss_ganon_teleport(mut g, idx)
+                }
+                return
+            }
+            // Cloaked invisible teleporting phase
+            if g.enemies[idx].aux0 > 0i16 {
+                g.enemies[idx].aux0 -= 1i16
+            }
+            if g.enemies[idx].aux1 > 0i16 {
+                g.enemies[idx].aux1 -= 1i16
+            } else {
+                g.enemies[idx].aux1 = 68i16
+                boss_ganon_teleport(mut g, idx)
+                boss_fire_aimed(
+                    mut g,
+                    g.enemies[idx].x_fp >> FP_SHIFT,
+                    g.enemies[idx].y_fp >> FP_SHIFT,
+                    .BossFireballUnblockable,
+                    2u8,
+                    576i32,
+                )
+            }
+        }
+        .None => {}
+    }
+}

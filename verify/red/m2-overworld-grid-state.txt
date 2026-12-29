@@ -1,0 +1,8 @@
+query-v2 test scope=workspace
+zelda.core.ow_grid_q1_q2_landmarks_and_biomes (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in zelda_core:zelda.core.ow_grid_q1_q2_landmarks_and_biomes (zelda_core/tests/overworld_tests.blood:434)
+1020 != 1022
+
+  rerun: blood test zelda.core.ow_grid_q1_q2_landmarks_and_biomes --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+FAIL m2-overworld-grid-state check_failed

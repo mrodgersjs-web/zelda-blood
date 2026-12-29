@@ -1,0 +1,488 @@
+namespace zelda.core
+
+// =========================================================================
+// Clean-Room NTSC 2A03 Sequencer, 31-SFX Preemption & 800-Sample Frame Driver
+// - Preserves AudioMiniState observable facade (sfx_id, sfx_timer, track_id, count)
+// - Honors frozen priority rules: RupeeTick >= Stairs, Stairs supersedes < Tier 7,
+//   manual g.audio.sfx_timer = 0 test clear sync, Tier 7 BossRoar/LinkDeath guard
+// - Lockstep 4-voice BGM sequencer with shadow-restore on SFX release
+// - Exact 4 quarter-frame blocks x 200 samples = 800 mono f32 samples @ 48 kHz
+// =========================================================================
+
+/// Resets all 2A03 hardware channels, filter states, sequencer & ring pointers cleanly in-place.
+pub fn apu_reset(mut g: GameState) {
+    g.audio = AudioMiniState {}
+    g.apu_p1 = ApuPulseState { sweep_flags: APU_SWEEP_NEGATE | APU_SWEEP_PULSE1 }
+    g.apu_p2 = ApuPulseState { sweep_flags: APU_SWEEP_NEGATE }
+    g.apu_tri = ApuTriangleState { tri_step: 15u8 }
+    g.apu_noise = ApuNoiseState { lfsr: 1u16, timer_cnt: 4u16 }
+    g.apu_mixer = ApuMixerState {}
+}
+
+priv fn apu_restore_pulse_from_shadow(mut p: ApuPulseState, is_p1: bool) {
+    p.sfx_active = 0u8
+    p.sweep_flags = APU_SWEEP_NEGATE | (if is_p1 { APU_SWEEP_PULSE1 } else { 0u8 })
+    p.sweep_shift = 0u8
+    p.sweep_period = 0u8
+    p.sweep_div = 0u8
+    if p.music_active != 0u8 && p.music_period >= 8u16 {
+        p.period = p.music_period
+        p.duty = (p.music_duty_vol >> 4u8) & 3u8
+        p.env_vol = p.music_duty_vol & 15u8
+        p.env_flags = APU_ENV_ENABLED | APU_ENV_CONST_VOL | APU_ENV_LOOP
+        p.length_cnt = 32u8
+    } else {
+        p.env_flags = 0u8
+        p.length_cnt = 0u8
+    }
+}
+
+priv fn apu_restore_tri_from_shadow(mut t: ApuTriangleState) {
+    t.sfx_active = 0u8
+    if t.music_active != 0u8 && t.music_period >= 8u16 {
+        t.period = t.music_period
+        t.linear_cnt = 64u8
+        t.linear_reload = 64u8
+        t.length_cnt = 32u8
+        t.flags = APU_TRI_ENABLED | APU_TRI_CONTROL
+    } else {
+        t.flags = 0u8
+        t.linear_cnt = 0u8
+        t.length_cnt = 0u8
+    }
+}
+
+priv fn apu_release_sfx_channels(mut g: GameState) {
+    if g.apu_p1.sfx_active != 0u8 {
+        apu_restore_pulse_from_shadow(mut g.apu_p1, true)
+    }
+    if g.apu_p2.sfx_active != 0u8 {
+        apu_restore_pulse_from_shadow(mut g.apu_p2, false)
+    }
+    if g.apu_tri.sfx_active != 0u8 {
+        apu_restore_tri_from_shadow(mut g.apu_tri)
+    }
+    if g.apu_noise.sfx_active != 0u8 {
+        g.apu_noise.sfx_active = 0u8
+        g.apu_noise.env_flags = 0u8
+        g.apu_noise.length_cnt = 0u8
+    }
+    g.apu_mixer.sfx_mask = 0u8
+}
+
+/// Triggers an SFX cue with 7-tier priority preemption and immediate frame-0 2A03 attack!
+pub fn audio_trigger_sfx(mut g: GameState, sfx: SfxId) {
+    if sfx is .None {
+        g.audio.sfx_id = .None
+        g.audio.sfx_timer = 0u16
+        g.audio.sfx_total = 0u16
+        g.audio.sfx_prio = 0u8
+        apu_release_sfx_channels(mut g)
+        return
+    }
+    // Synchronize if caller/test manually zeroed sfx_timer or sfx_id
+    let cur_prio: u8 = if g.audio.sfx_timer == 0u16 || (g.audio.sfx_id is .None) {
+        0u8
+    } else {
+        g.audio.sfx_prio
+    }
+    let new_prio = sfx_priority(sfx)
+    // Preemption law: allow if idle, equal/higher tier, OR room-transition Stairs/Scroll over non-critical (<7)
+    let allow = cur_prio == 0u8
+        || new_prio >= cur_prio
+        || ((sfx is .Stairs | .Scroll) && cur_prio < 7u8)
+    if !allow {
+        return
+    }
+
+    apu_release_sfx_channels(mut g)
+    let dur = sfx_duration(sfx)
+    let mask = sfx_channel_mask(sfx)
+    g.audio.sfx_id = sfx
+    g.audio.sfx_prio = new_prio
+    g.audio.sfx_timer = dur
+    g.audio.sfx_total = dur
+    g.apu_mixer.sfx_mask = mask
+
+    if (mask & APU_SFX_CH_P1) != 0u8 { g.apu_p1.sfx_active = 1u8 }
+    if (mask & APU_SFX_CH_P2) != 0u8 { g.apu_p2.sfx_active = 1u8 }
+    if (mask & APU_SFX_CH_TRI) != 0u8 { g.apu_tri.sfx_active = 1u8 }
+    if (mask & APU_SFX_CH_NOISE) != 0u8 { g.apu_noise.sfx_active = 1u8 }
+
+    // Frame-0 transient lands immediately on triggering frame (0-frame lag!)
+    apu_apply_sfx_frame(sfx, 0u16, dur, mut g.apu_p1, mut g.apu_p2, mut g.apu_tri, mut g.apu_noise)
+}
+
+/// Resolves the active clean-room music TrackId for the current GameState.
+pub fn audio_track_for_state(g: GameState) -> TrackId {
+    if g.flow.mode is .SubscreenPause | .SelectFreeze | .Dying {
+        return .None
+    }
+    if g.dungeon.triforce_fanfare_timer > 0u8 {
+        return .TriforceFanfare
+    }
+    if (g.flow.mode is .Basement) && g.dungeon.fanfare_timer > 0u8 {
+        return .ItemFanfare
+    }
+    if g.apu_mixer.jingle_timer > 0u16 && !(g.apu_mixer.jingle_track is .None) {
+        return g.apu_mixer.jingle_track
+    }
+    match g.flow.mode {
+        .Title | .AttractStory | .AttractTreasures => .Title
+        .FileSelect | .NameRegister | .Elimination => .FileSelect
+        .Overworld => .Overworld
+        .Cave => .Underworld
+        .Dungeon | .Basement => if g.room.dungeon_id == 9u8 { .DeathMountain } else { .Underworld }
+        .ScrollTransition => if g.room.dungeon_id == 9u8 {
+            .DeathMountain
+        } else if g.room.dungeon_id != 0u8 {
+            .Underworld
+        } else {
+            .Overworld
+        }
+        .SubscreenPause | .SelectFreeze | .Dying => .None
+        .GameOverMenu => .GameOver
+        .Ending => if g.flow.mode_timer < APU_RESCUE_FANFARE_FRAMES { .RescueFanfare } else { .EndingCredits }
+        .Credits => .EndingCredits
+    }
+}
+
+priv fn apu_reset_music_voices(mut g: GameState) {
+    g.audio.seq_tick = 0u32
+    g.audio.seq_step_p1 = 0u16
+    g.audio.seq_step_p2 = 0u16
+    g.audio.seq_step_tri = 0u16
+    g.audio.seq_step_noi = 0u16
+    g.apu_p1.seq_wait = 0u16
+    g.apu_p1.music_active = 0u8
+    g.apu_p1.music_period = 0u16
+    g.apu_p2.seq_wait = 0u16
+    g.apu_p2.music_active = 0u8
+    g.apu_p2.music_period = 0u16
+    g.apu_tri.seq_wait = 0u16
+    g.apu_tri.music_active = 0u8
+    g.apu_tri.music_period = 0u16
+    g.apu_noise.seq_wait = 0u16
+
+    if g.apu_p1.sfx_active == 0u8 {
+        g.apu_p1.env_flags = 0u8
+        g.apu_p1.length_cnt = 0u8
+    }
+    if g.apu_p2.sfx_active == 0u8 {
+        g.apu_p2.env_flags = 0u8
+        g.apu_p2.length_cnt = 0u8
+    }
+    if g.apu_tri.sfx_active == 0u8 {
+        g.apu_tri.flags = 0u8
+        g.apu_tri.linear_cnt = 0u8
+        g.apu_tri.length_cnt = 0u8
+    }
+    if g.apu_noise.sfx_active == 0u8 {
+        g.apu_noise.env_flags = 0u8
+        g.apu_noise.length_cnt = 0u8
+    }
+}
+
+priv fn apu_step_pulse_seq(
+    mut p: ApuPulseState,
+    voice: u8,
+    track: TrackId,
+    step_in: u16,
+    duty: u8,
+    vol: u8,
+    is_p1: bool,
+) -> u16 {
+    let step = step_in
+    if p.seq_wait > 0u16 {
+        p.seq_wait -= 1u16
+        return step
+    }
+    let pair = apu_track_read_pair(voice, track, step)
+    let note = (pair >> 8u16).to_u8()
+    let dur = (pair & 0xFFu16).to_u8()
+
+    if note == 255u8 {
+        if dur == 0u8 {
+            let p0 = apu_track_read_pair(voice, track, 0u16)
+            let n0 = (p0 >> 8u16).to_u8()
+            let d0 = (p0 & 0xFFu16).to_u8()
+            let per0 = apu_note_period(n0)
+            p.seq_wait = if d0 > 1u8 { (d0 - 1u8).to_u16() } else { 0u16 }
+            p.music_period = per0
+            p.music_duty_vol = ((duty & 3u8) << 4u8) | (vol & 15u8)
+            p.music_active = if per0 >= 8u16 && vol > 0u8 { 1u8 } else { 0u8 }
+            if p.sfx_active == 0u8 {
+                apu_restore_pulse_from_shadow(mut p, is_p1)
+            }
+            return 1u16
+        } else {
+            p.music_active = 0u8
+            p.seq_wait = 60u16
+            if p.sfx_active == 0u8 {
+                p.env_flags = 0u8
+                p.length_cnt = 0u8
+            }
+            return step
+        }
+    }
+
+    let per = apu_note_period(note)
+    p.seq_wait = if dur > 1u8 { (dur - 1u8).to_u16() } else { 0u16 }
+    p.music_period = per
+    p.music_duty_vol = ((duty & 3u8) << 4u8) | (vol & 15u8)
+    p.music_active = if per >= 8u16 && vol > 0u8 { 1u8 } else { 0u8 }
+    if p.sfx_active == 0u8 {
+        if p.music_active != 0u8 {
+            p.period = per
+            p.duty = duty & 3u8
+            p.env_vol = vol & 15u8
+            p.env_flags = APU_ENV_ENABLED | APU_ENV_CONST_VOL | APU_ENV_LOOP
+            p.length_cnt = 32u8
+            p.sweep_flags = APU_SWEEP_NEGATE | (if is_p1 { APU_SWEEP_PULSE1 } else { 0u8 })
+            p.sweep_shift = 0u8
+        } else {
+            p.env_flags = 0u8
+            p.length_cnt = 0u8
+        }
+    }
+    step + 1u16
+}
+
+priv fn apu_step_tri_seq(mut t: ApuTriangleState, track: TrackId, step_in: u16) -> u16 {
+    let step = step_in
+    if t.seq_wait > 0u16 {
+        t.seq_wait -= 1u16
+        return step
+    }
+    let pair = apu_track_read_pair(2u8, track, step)
+    let note = (pair >> 8u16).to_u8()
+    let dur = (pair & 0xFFu16).to_u8()
+
+    if note == 255u8 {
+        if dur == 0u8 {
+            let p0 = apu_track_read_pair(2u8, track, 0u16)
+            let n0 = (p0 >> 8u16).to_u8()
+            let d0 = (p0 & 0xFFu16).to_u8()
+            let per0 = apu_note_period(n0)
+            t.seq_wait = if d0 > 1u8 { (d0 - 1u8).to_u16() } else { 0u16 }
+            t.music_period = per0
+            t.music_active = if per0 >= 8u16 { 1u8 } else { 0u8 }
+            if t.sfx_active == 0u8 {
+                apu_restore_tri_from_shadow(mut t)
+            }
+            return 1u16
+        } else {
+            t.music_active = 0u8
+            t.seq_wait = 60u16
+            if t.sfx_active == 0u8 {
+                t.flags = 0u8
+                t.linear_cnt = 0u8
+            }
+            return step
+        }
+    }
+
+    let per = apu_note_period(note)
+    t.seq_wait = if dur > 1u8 { (dur - 1u8).to_u16() } else { 0u16 }
+    t.music_period = per
+    t.music_active = if per >= 8u16 { 1u8 } else { 0u8 }
+    if t.sfx_active == 0u8 {
+        apu_restore_tri_from_shadow(mut t)
+    }
+    step + 1u16
+}
+
+priv fn apu_step_noise_seq(mut n: ApuNoiseState, track: TrackId, step_in: u16) -> u16 {
+    let step = step_in
+    if n.seq_wait > 0u16 {
+        n.seq_wait -= 1u16
+        return step
+    }
+    let pair = apu_track_read_pair(3u8, track, step)
+    let drum = (pair >> 8u16).to_u8()
+    let dur = (pair & 0xFFu16).to_u8()
+
+    if drum == 255u8 {
+        if dur == 0u8 {
+            let p0 = apu_track_read_pair(3u8, track, 0u16)
+            let d0 = (p0 >> 8u16).to_u8()
+            let w0 = (p0 & 0xFFu16).to_u8()
+            n.seq_wait = if w0 > 1u8 { (w0 - 1u8).to_u16() } else { 0u16 }
+            if n.sfx_active == 0u8 {
+                apu_load_drum_hit(mut n, d0)
+            }
+            return 1u16
+        } else {
+            n.seq_wait = 60u16
+            if n.sfx_active == 0u8 {
+                n.env_flags = 0u8
+                n.length_cnt = 0u8
+            }
+            return step
+        }
+    }
+
+    n.seq_wait = if dur > 1u8 { (dur - 1u8).to_u16() } else { 0u16 }
+    if n.sfx_active == 0u8 {
+        apu_load_drum_hit(mut n, drum)
+    }
+    step + 1u16
+}
+
+/// Auto-latches RecorderMelody (54f 6-note) and GanonFanfare (72f) cleanly without touching gameplay modules.
+priv fn apu_update_jingle_latches(mut g: GameState) {
+    // 1. Recorder 6-note melody auto-latch (Overworld + Dungeon Digdogger!)
+    if g.overworld.recorder_timer > 0u8 {
+        if g.apu_mixer.rec_latch == 0u8 {
+            g.apu_mixer.jingle_track = .RecorderMelody
+            g.apu_mixer.jingle_timer = APU_RECORDER_MELODY_FRAMES
+            g.apu_mixer.rec_latch = 1u8
+        }
+        // In Dungeon mode overworld.blood does not tick recorder_timer; tick it down ONLY in .Dungeon
+        if g.flow.mode is .Dungeon {
+            g.overworld.recorder_timer -= 1u8
+        }
+    } else {
+        g.apu_mixer.rec_latch = 0u8
+    }
+
+    // 2. L9 Ganon BossRoom arrival fanfare (entry room r59 stays strictly DeathMountain!)
+    let in_ganon_room = (g.flow.mode is .Dungeon)
+        && g.room.dungeon_id == 9u8
+        && (g.dungeon.special is .BossRoom)
+        && g.enemies.len() > 0u64
+        && g.enemies[0u64].active
+        && (g.enemies[0u64].boss_kind is .Ganon)
+    if in_ganon_room {
+        if g.apu_mixer.ganon_intro_flag == 0u8 {
+            g.apu_mixer.jingle_track = .GanonFanfare
+            g.apu_mixer.jingle_timer = APU_GANON_FANFARE_FRAMES
+            g.apu_mixer.ganon_intro_flag = 1u8
+        }
+    } else if g.room.dungeon_id != 9u8 || !(g.dungeon.special is .BossRoom) {
+        g.apu_mixer.ganon_intro_flag = 0u8
+    }
+}
+
+/// Synthesizes exactly 800 mono 48 kHz f32 samples (4 x 200 quarter-frame blocks) into g.audio_ring.
+@overflow(wrap)
+pub fn apu_synth_frame_800(mut g: GameState) {
+    if g.audio_ring.len() < AUDIO_RING_CAPACITY_U64 {
+        return
+    }
+
+    // 1. Update jingle auto-latches & resolve active TrackId
+    apu_update_jingle_latches(mut g)
+    let track = audio_track_for_state(g)
+    g.audio.track_id = track
+
+    // 2. Handle track switch cleanly (preserving active SFX channels!)
+    if track != g.audio.prev_track {
+        g.audio.prev_track = track
+        apu_reset_music_voices(mut g)
+    }
+
+    // 3. Synchronize manual test clear of g.audio.sfx_timer / g.audio.sfx_id
+    if (g.audio.sfx_timer == 0u16 || (g.audio.sfx_id is .None)) && g.apu_mixer.sfx_mask != 0u8 {
+        g.audio.sfx_id = .None
+        g.audio.sfx_timer = 0u16
+        g.audio.sfx_prio = 0u8
+        apu_release_sfx_channels(mut g)
+    }
+
+    // Dedicated 4-voice ItemFanfare/TriforceFanfare plays unmasked even when gameplay triggers .SecretChime
+    // (keeps g.audio.sfx_id & sfx_timer intact for frozen-test observability!)
+    let mask_secret_for_fanfare = (track is .ItemFanfare | .TriforceFanfare) && (g.audio.sfx_id is .SecretChime)
+    if mask_secret_for_fanfare && g.apu_mixer.sfx_mask != 0u8 {
+        apu_release_sfx_channels(mut g)
+    }
+
+    // 4. Advance all 4 BGM voice sequencers in lockstep (even under SFX preemption!)
+    if track is .None {
+        apu_reset_music_voices(mut g)
+    } else {
+        let tim = apu_track_timbre(track)
+        g.audio.seq_step_p1 = apu_step_pulse_seq(mut g.apu_p1, 0u8, track, g.audio.seq_step_p1, tim[0u64], tim[1u64], true)
+        g.audio.seq_step_p2 = apu_step_pulse_seq(mut g.apu_p2, 1u8, track, g.audio.seq_step_p2, tim[2u64], tim[3u64], false)
+        g.audio.seq_step_tri = apu_step_tri_seq(mut g.apu_tri, track, g.audio.seq_step_tri)
+        g.audio.seq_step_noi = apu_step_noise_seq(mut g.apu_noise, track, g.audio.seq_step_noi)
+        g.audio.seq_tick += 1u32
+    }
+
+    // 5. Update active SFX hardware envelope for this frame
+    if g.audio.sfx_timer > 0u16 && !(g.audio.sfx_id is .None) && !mask_secret_for_fanfare {
+        let elapsed = if g.audio.sfx_total >= g.audio.sfx_timer {
+            g.audio.sfx_total - g.audio.sfx_timer
+        } else {
+            0u16
+        }
+        apu_apply_sfx_frame(g.audio.sfx_id, elapsed, g.audio.sfx_total, mut g.apu_p1, mut g.apu_p2, mut g.apu_tri, mut g.apu_noise)
+    }
+
+    // 6. Synthesize 4 quarter-frame blocks x 200 samples = EXACT 800 samples @ 48,000 Hz!
+    let w_idx = g.audio.write_idx
+    let r_idx = g.audio.read_idx
+    let cnt = g.audio.count
+
+    for qf in 0u8..4u8 {
+        // 240 Hz quarter-frame clock (envelopes + triangle linear counter)
+        apu_pulse_clock_env(mut g.apu_p1)
+        apu_pulse_clock_env(mut g.apu_p2)
+        apu_tri_clock_linear(mut g.apu_tri)
+        apu_noise_clock_env(mut g.apu_noise)
+
+        // 120 Hz half-frame clock (sweeps + length counters on qf 1 & 3)
+        if qf == 1u8 || qf == 3u8 {
+            apu_pulse_clock_sweep_len(mut g.apu_p1)
+            apu_pulse_clock_sweep_len(mut g.apu_p2)
+            apu_tri_clock_length(mut g.apu_tri)
+            apu_noise_clock_length(mut g.apu_noise)
+        }
+
+        for _ in 0u32..APU_QUARTER_SAMPLES {
+            let cyc = apu_next_sample_cpu_cycles(mut g.apu_mixer)
+            let s_p1 = apu_pulse_step_sample(mut g.apu_p1, cyc)
+            let s_p2 = apu_pulse_step_sample(mut g.apu_p2, cyc)
+            let s_tri = apu_tri_step_sample(mut g.apu_tri, cyc)
+            let s_noi = apu_noise_step_sample(mut g.apu_noise, cyc)
+            let raw = apu_mix_nonlinear(s_p1, s_p2, s_tri, s_noi)
+            let out = apu_filter_sample(mut g.apu_mixer, raw)
+
+            g.audio_ring[w_idx.to_u64()] = out
+            w_idx += 1u32
+            if w_idx >= AUDIO_RING_CAPACITY {
+                w_idx = 0u32
+            }
+            if cnt == AUDIO_RING_CAPACITY {
+                r_idx += 1u32
+                if r_idx >= AUDIO_RING_CAPACITY {
+                    r_idx = 0u32
+                }
+            } else {
+                cnt += 1u32
+            }
+        }
+    }
+
+    g.audio.write_idx = w_idx
+    g.audio.read_idx = r_idx
+    g.audio.count = cnt
+
+    // 7. Advance jingle & SFX expiry timers (never drain jingle_timer while paused/frozen!)
+    if !(g.flow.mode is .SubscreenPause | .SelectFreeze) && g.apu_mixer.jingle_timer > 0u16 {
+        g.apu_mixer.jingle_timer -= 1u16
+        if g.apu_mixer.jingle_timer == 0u16 {
+            g.apu_mixer.jingle_track = .None
+        }
+    }
+
+    if g.audio.sfx_timer > 0u16 {
+        g.audio.sfx_timer -= 1u16
+        if g.audio.sfx_timer == 0u16 {
+            g.audio.sfx_id = .None
+            g.audio.sfx_prio = 0u8
+            g.audio.sfx_total = 0u16
+            apu_release_sfx_channels(mut g)
+        }
+    }
+}

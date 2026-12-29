@@ -1,0 +1,8 @@
+query-v2 test scope=workspace
+zelda.core.dg_entry_exit_continue_and_retaliation_liveness (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in zelda_core:zelda.core.dg_entry_exit_continue_and_retaliation_liveness (zelda_core/tests/dungeon_tests.blood:1648)
+119 != 69
+
+  rerun: blood test zelda.core.dg_entry_exit_continue_and_retaliation_liveness --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+FAIL m3-entry-exit-continue-liveness check_failed

@@ -1,0 +1,8 @@
+query-v2 test scope=workspace
+zelda.core.scroll_vertical_44f_cadence_and_border_clamp (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in zelda_core:zelda.core.scroll_vertical_44f_cadence_and_border_clamp (zelda_core/tests/core_flow_tests.blood:601)
+8 != 0
+
+  rerun: blood test zelda.core.scroll_vertical_44f_cadence_and_border_clamp --engine native
+listed=0 picked=3 executed=3 passed=2 failed=1 skipped=0 refused=0
+FAIL m1-scroll-death-liveness check_failed

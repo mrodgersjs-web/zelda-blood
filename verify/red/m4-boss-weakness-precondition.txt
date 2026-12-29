@@ -1,0 +1,7 @@
+query-v2 test scope=workspace
+zelda.core.cb_all_seven_bosses_and_patra_mechanics (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in zelda_core:zelda.core.cb_all_seven_bosses_and_patra_mechanics (zelda_core/tests/combat_ai_tests.blood:1373)
+
+  rerun: blood test zelda.core.cb_all_seven_bosses_and_patra_mechanics --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+FAIL m4-boss-weakness-precondition check_failed

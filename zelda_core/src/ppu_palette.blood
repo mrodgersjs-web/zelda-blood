@@ -1,0 +1,261 @@
+namespace zelda.core
+
+// =========================================================================
+// Clean-Room Exact 54-Color NTSC NES 2C02 Master Palette & Sub-Palette RAM
+// - Strictly 54 unique RGB triples (zero $0D blacker-than-black, zero dupes)
+// - Indices 0..15 preserve exact M1-M4 prefix; 16..53 complete 2C02 gamut
+// - Hardware-faithful 4 BG + 4 Sprite sub-palettes (<= 25 colors/frame)
+// - Dynamic SP0 Ring swap shared by Link, Princess Zelda, Old Man & Merchant
+// =========================================================================
+
+pub const PAL_2C02: [u8; 162] = [
+    // 0..15: Exact M1-M4 prefix
+    0u8, 0u8, 0u8,       //  0: $0F Black
+    252u8, 252u8, 252u8, //  1: $30 White
+    102u8, 102u8, 102u8, //  2: $00 DarkGray
+    173u8, 173u8, 173u8, //  3: $10 LightGray
+    252u8, 216u8, 168u8, //  4: $36 Sand
+    0u8, 168u8, 0u8,     //  5: $1A Green
+    88u8, 216u8, 84u8,   //  6: $2A BrightGreen
+    168u8, 76u8, 0u8,    //  7: $17 Brown
+    252u8, 152u8, 56u8,  //  8: $27 SkinOrange
+    216u8, 40u8, 0u8,    //  9: $16 Crimson
+    60u8, 188u8, 252u8,  // 10: $21 Cyan
+    0u8, 0u8, 188u8,     // 11: $02 DeepBlue
+    0u8, 88u8, 248u8,    // 12: $12 RoyalBlue
+    252u8, 184u8, 248u8, // 13: $34 TwilightPink
+    108u8, 40u8, 0u8,    // 14: $07 DarkBrown
+    252u8, 216u8, 0u8,   // 15: $28 Gold
+
+    // 16..17: Remaining 2 hardware grays
+    60u8, 60u8, 60u8,    // 16: $2D Charcoal
+    212u8, 212u8, 212u8, // 17: $3D Silver
+
+    // 18..27: Remaining 10 Row-0 dark hues
+    0u8, 32u8, 136u8,    // 18: $01 MidBlue
+    68u8, 40u8, 188u8,   // 19: $03 DeepIndigo
+    148u8, 0u8, 132u8,   // 20: $04 DarkPlum
+    168u8, 0u8, 32u8,    // 21: $05 Burgundy
+    168u8, 16u8, 0u8,    // 22: $06 BrickRed
+    80u8, 48u8, 0u8,     // 23: $08 DarkOlive
+    0u8, 120u8, 0u8,     // 24: $09 DeepForest
+    0u8, 104u8, 0u8,     // 25: $0A DarkMoss
+    0u8, 88u8, 0u8,      // 26: $0B DeepPine
+    0u8, 64u8, 88u8,     // 27: $0C DarkTeal
+
+    // 28..35: Remaining 8 Row-1 mid hues
+    0u8, 112u8, 236u8,   // 28: $11 Cobalt
+    104u8, 68u8, 252u8,  // 29: $13 Violet
+    216u8, 0u8, 204u8,   // 30: $14 Magenta
+    228u8, 0u8, 88u8,    // 31: $15 RubyRose
+    172u8, 124u8, 0u8,   // 32: $18 Ochre
+    0u8, 184u8, 0u8,     // 33: $19 Emerald
+    0u8, 168u8, 68u8,    // 34: $1B Jade
+    0u8, 136u8, 136u8,   // 35: $1C Teal
+
+    // 36..43: Remaining 8 Row-2 bright hues
+    104u8, 136u8, 252u8, // 36: $22 Cornflower
+    152u8, 120u8, 248u8, // 37: $23 Lavender
+    248u8, 120u8, 248u8, // 38: $24 Orchid
+    248u8, 88u8, 152u8,  // 39: $25 FairyPink
+    248u8, 120u8, 88u8,  // 40: $26 Coral
+    184u8, 248u8, 24u8,  // 41: $29 Lime
+    88u8, 248u8, 152u8,  // 42: $2B Mint
+    0u8, 232u8, 216u8,   // 43: $2C Aqua
+
+    // 44..53: Remaining 10 Row-3 pastel hues
+    164u8, 228u8, 252u8, // 44: $31 IceBlue
+    184u8, 184u8, 248u8, // 45: $32 Periwinkle
+    216u8, 184u8, 248u8, // 46: $33 PaleLilac
+    248u8, 164u8, 192u8, // 47: $35 BlushRose
+    248u8, 216u8, 120u8, // 48: $37 Sandstone
+    228u8, 228u8, 160u8, // 49: $38 Parchment
+    216u8, 248u8, 120u8, // 50: $39 PaleLime
+    184u8, 248u8, 184u8, // 51: $3A PaleMint
+    184u8, 248u8, 216u8, // 52: $3B Seafoam
+    160u8, 248u8, 248u8, // 53: $3C PaleAqua
+]
+
+// 6 Overworld Biomes x 13 bytes: [backdrop, BG0(3), BG1(3), BG2(3), BG3(3)]
+// BG0: Trees/Bushes, BG1: Cliffs/Walls/Rocks, BG2: Water/Falls, BG3: Statues/Entrances/Bridges
+pub const BIOME_BG_PALS: [u8; 78] = [
+    // 0: Plains (Sand, Moss/Green/BrightGreen, DarkBrown/Brown/Skin, Deep/Royal/Cyan, Black/DarkGray/LightGray)
+    4u8,  25u8, 5u8, 6u8,   14u8, 7u8, 8u8,    11u8, 12u8, 10u8,  0u8, 2u8, 3u8,
+    // 1: Hills (Sand, DarkOlive/Ochre/Green, DarkBrown/Brown/Coral, MidBlue/Cobalt/Cyan, Black/Charcoal/LightGray)
+    4u8,  23u8, 32u8, 5u8,  14u8, 7u8, 40u8,   18u8, 28u8, 10u8,  0u8, 16u8, 3u8,
+    // 2: Coast (Sand, DarkMoss/Jade/BrightGreen, DarkBrown/Brown/Sandstone, Cobalt/Cyan/IceBlue, Black/Brown/White)
+    4u8,  25u8, 34u8, 6u8,  14u8, 7u8, 48u8,   28u8, 10u8, 44u8,  0u8, 7u8, 1u8,
+    // 3: Graveyard (LightGray, Charcoal/DarkGray/Moss, Charcoal/DarkGray/Silver, MidBlue/DarkTeal/DarkGray, Black/DarkGray/White)
+    3u8,  16u8, 2u8, 25u8,  16u8, 2u8, 17u8,   18u8, 27u8, 2u8,   0u8, 2u8, 1u8,
+    // 4: Desert (Sandstone, DarkOlive/Green/PaleLime, DarkBrown/Ochre/Skin, DarkTeal/Teal/Aqua, Black/Brown/Sand)
+    48u8, 23u8, 5u8, 50u8,  14u8, 32u8, 8u8,   27u8, 35u8, 43u8,  0u8, 7u8, 4u8,
+    // 5: DeathMountain (Silver, DarkBrown/BrickRed/Skin, Charcoal/DarkGray/LightGray, MidBlue/DeepBlue/Cyan, Black/DarkBrown/White)
+    17u8, 14u8, 22u8, 8u8,  16u8, 2u8, 3u8,    18u8, 11u8, 10u8,  0u8, 14u8, 1u8,
+]
+
+// 9 Dungeon Themes x 13 bytes: [backdrop(floor), BG0(floor/blocks), BG1(walls), BG2(moat/lava), BG3(doors/statues/stairs)]
+pub const DUNGEON_BG_PALS: [u8; 117] = [
+    // 0: Teal (Q1 L1, Q2 L1)
+    18u8, 0u8, 27u8, 35u8,   0u8, 35u8, 43u8,  11u8, 28u8, 10u8,  0u8, 7u8, 15u8,
+    // 1: Blue (Q1 L2)
+    11u8, 0u8, 18u8, 28u8,   0u8, 28u8, 36u8,  27u8, 10u8, 44u8,  0u8, 7u8, 15u8,
+    // 2: Green (Q1 L3/5/7, Q2 L2/8)
+    16u8, 0u8, 25u8, 5u8,    0u8, 5u8, 6u8,    11u8, 27u8, 35u8,  0u8, 7u8, 15u8,
+    // 3: DarkYellow (Q1 L4)
+    23u8, 0u8, 14u8, 32u8,   0u8, 32u8, 48u8,  18u8, 28u8, 10u8,  0u8, 7u8, 15u8,
+    // 4: Yellow (Q1 L6, Q2 L5/6)
+    14u8, 0u8, 7u8, 8u8,     0u8, 8u8, 15u8,   27u8, 35u8, 10u8,  0u8, 2u8, 1u8,
+    // 5: WhiteGray (Q1 L8, Q2 L7/9)
+    16u8, 0u8, 2u8, 3u8,     0u8, 3u8, 1u8,    22u8, 9u8, 40u8,   0u8, 7u8, 15u8,
+    // 6: DarkBlue (Q2 L3)
+    0u8,  16u8, 18u8, 11u8,  0u8, 11u8, 12u8,  27u8, 35u8, 10u8,  0u8, 7u8, 15u8,
+    // 7: TealGreen (Q2 L4)
+    27u8, 0u8, 26u8, 34u8,   0u8, 34u8, 42u8,  18u8, 35u8, 43u8,  0u8, 7u8, 15u8,
+    // 8: DeathMountainBlack (Q1 L9 Skull — authentic pitch black floor)
+    0u8,  0u8, 16u8, 2u8,    0u8, 3u8, 17u8,   22u8, 9u8, 40u8,   0u8, 7u8, 15u8,
+]
+
+// 7 Special Scene BG Tables x 13 bytes:
+// 0=Cave, 1=Basement, 2=Title, 3=Attract, 4=FileSelect, 5=Subscreen, 6=Ending
+pub const SCENE_BG_PALS: [u8; 91] = [
+    // 0: Cave (Black, Brick DarkBrown/Brown/Skin, Flames Crimson/Skin/Gold, Stairs Charcoal/DarkGray/LightGray, Text White)
+    0u8,  14u8, 7u8, 8u8,    9u8, 8u8, 15u8,   16u8, 2u8, 3u8,    0u8, 13u8, 1u8,
+    // 1: Basement (Black, Side Brick MidBlue/Cobalt/LightGray, Ladder DarkBrown/Brown/Skin, Accent, Text)
+    0u8,  18u8, 28u8, 3u8,   14u8, 7u8, 8u8,   16u8, 2u8, 1u8,    0u8, 12u8, 10u8,
+    // 2: Title (TwilightPink sky, Cliff DarkBrown/Brown/Skin, Waterfall Royal/Cyan/White, Plaque Brick/Crimson/Gold, Triforce)
+    13u8, 14u8, 7u8, 8u8,    12u8, 10u8, 1u8,  22u8, 9u8, 15u8,   7u8, 15u8, 48u8,
+    // 3: Attract (Black, Vine Moss/Green/BrightGreen, Royal frame, Gold header, White scroll)
+    0u8,  25u8, 5u8, 6u8,    11u8, 12u8, 10u8, 7u8, 15u8, 1u8,    22u8, 9u8, 47u8,
+    // 4: FileSelect / Register / Eliminate (Black, Royal frame, Crimson frame, Gold cursor, Gray empty)
+    0u8,  11u8, 12u8, 10u8,  22u8, 9u8, 15u8,  2u8, 3u8, 1u8,     25u8, 5u8, 6u8,
+    // 5: Subscreen (Black, Royal frame, Crimson cursor, Gold Triforce, Cyan map)
+    0u8,  11u8, 12u8, 10u8,  22u8, 9u8, 15u8,  7u8, 8u8, 15u8,    16u8, 2u8, 1u8,
+    // 6: Ending / Credits (Black, Blue altar flame, Gold Triforce, Royal border, Starlight)
+    0u8,  12u8, 10u8, 44u8,  7u8, 15u8, 1u8,   11u8, 12u8, 1u8,   25u8, 5u8, 6u8,
+]
+
+// Dynamic SP0 Ring Table (8 x 3 bytes):
+// 0=Ring0 Green, 1=Ring1 Blue(IceBlue/Cobalt), 2=Ring2 Red(Crimson/Gold),
+// 3..6=Link 4-phase i-frame flash, 7=Clock golden shimmer
+pub const SP0_RING_PALS: [u8; 24] = [
+    5u8,  8u8, 7u8,   // 0: No Ring — Green / Skin / Brown
+    44u8, 8u8, 12u8,  // 1: Blue Ring — IceBlue / Skin / RoyalBlue
+    9u8,  8u8, 15u8,  // 2: Red Ring — Crimson / Skin / Gold
+    9u8,  15u8, 1u8,  // 3: i-frame phase 0
+    15u8, 1u8, 7u8,   // 4: i-frame phase 1
+    10u8, 1u8, 12u8,  // 5: i-frame phase 2
+    1u8,  44u8, 9u8,  // 6: i-frame phase 3
+    15u8, 1u8, 9u8,   // 7: Clock golden shimmer
+]
+
+// Shared Sprite Sub-Palettes & Boss Variants (8 x 3 bytes):
+// 0=SP1 Warm/Red, 1=SP2 Cool/Blue, 2=SP3 Gold/Green/Brown,
+// 3=Boss Green Dragon (Aquamentus/Gleeok/Manhandla), 4=Ganon Reveal (Teal/Blue/Crimson),
+// 5=Ganon Stunned (Brown/Crimson/Gold), 6=OldWoman/Fairy (TwilightPink/BlushRose/White),
+// 7=HitFlash White/Gold/Cyan
+pub const SPRITE_PALS: [u8; 24] = [
+    9u8,  8u8, 1u8,   // 0: SP1 Warm (Crimson, Skin, White)
+    12u8, 10u8, 1u8,  // 1: SP2 Cool (RoyalBlue, Cyan, White)
+    15u8, 5u8, 7u8,   // 2: SP3 Gold/Earth (Gold, Green, Brown)
+    6u8,  5u8, 15u8,  // 3: Boss Dragon (BrightGreen, Green, Gold)
+    35u8, 12u8, 9u8,  // 4: Ganon Hit-Reveal (Teal, RoyalBlue, Crimson)
+    7u8,  9u8, 15u8,  // 5: Ganon Stunned (Brown, Crimson, Gold)
+    13u8, 47u8, 1u8,  // 6: Fairy / OldWoman (TwilightPink, BlushRose, White)
+    1u8,  15u8, 10u8, // 7: Hit Flash (White, Gold, Cyan)
+]
+
+/// Returns true iff (r, g_c, b) is an exact member of the 54-color NTSC 2C02 master LUT.
+pub fn is_in_pal_2c02(r: u8, g_c: u8, b: u8) -> bool {
+    for i in 0u64..PAL_2C02_COUNT {
+        let base = i * 3u64
+        if PAL_2C02[base] == r && PAL_2C02[base + 1u64] == g_c && PAL_2C02[base + 2u64] == b {
+            return true
+        }
+    }
+    false
+}
+
+/// Safe index lookup into the 54-color 2C02 master LUT (clamps out-of-range indices to Black 0).
+pub fn pal_2c02_r(idx: u8) -> u8 {
+    let i = if idx.to_u64() < PAL_2C02_COUNT { idx.to_u64() } else { 0u64 }
+    PAL_2C02[i * 3u64]
+}
+
+pub fn pal_2c02_g(idx: u8) -> u8 {
+    let i = if idx.to_u64() < PAL_2C02_COUNT { idx.to_u64() } else { 0u64 }
+    PAL_2C02[i * 3u64 + 1u64]
+}
+
+pub fn pal_2c02_b(idx: u8) -> u8 {
+    let i = if idx.to_u64() < PAL_2C02_COUNT { idx.to_u64() } else { 0u64 }
+    PAL_2C02[i * 3u64 + 2u64]
+}
+
+priv fn ppu_fill_sp_defaults(mut p: PpuPaletteRam, ring: u8) {
+    let r_idx: u64 = if ring == 0u8 { 0u64 } else if ring == 1u8 { 3u64 } else { 6u64 }
+    // SP0: Dynamic Ring palette (shared by Link, Princess Zelda, Old Man & Merchant!)
+    p.sp[0u64] = SP0_RING_PALS[r_idx]
+    p.sp[1u64] = SP0_RING_PALS[r_idx + 1u64]
+    p.sp[2u64] = SP0_RING_PALS[r_idx + 2u64]
+    // SP1..SP3: Warm / Cool / Gold-Earth shared sprite palettes
+    for k in 0u64..9u64 {
+        p.sp[3u64 + k] = SPRITE_PALS[k]
+    }
+}
+
+priv fn ppu_load_bg_row(mut p: PpuPaletteRam, table: [u8], row: u64) {
+    let base = row * 13u64
+    p.backdrop = table[base]
+    for k in 0u64..12u64 {
+        p.bg[k] = table[base + 1u64 + k]
+    }
+}
+
+/// Builds the active 28-byte PpuPaletteRam for an Overworld biome (<= 25 colors/frame).
+pub fn ppu_palette_for_overworld(biome: OverworldBiome, ring: u8) -> PpuPaletteRam {
+    let p = PpuPaletteRam {}
+    ppu_load_bg_row(mut p, BIOME_BG_PALS, biome.to_u8().to_u64())
+    ppu_fill_sp_defaults(mut p, ring)
+    p
+}
+
+/// Builds the active 28-byte PpuPaletteRam for any of the 9 Dungeon themes (<= 25 colors/frame).
+pub fn ppu_palette_for_dungeon(dg_pal: DungeonPalette, ring: u8) -> PpuPaletteRam {
+    let p = PpuPaletteRam {}
+    ppu_load_bg_row(mut p, DUNGEON_BG_PALS, dg_pal.to_u8().to_u64())
+    ppu_fill_sp_defaults(mut p, ring)
+    p
+}
+
+/// Builds the active 28-byte PpuPaletteRam for special scenes (0=Cave..6=Ending).
+pub fn ppu_palette_for_scene(scene_idx: u8, ring: u8) -> PpuPaletteRam {
+    let p = PpuPaletteRam {}
+    let row = if scene_idx < 7u8 { scene_idx.to_u64() } else { 0u64 }
+    ppu_load_bg_row(mut p, SCENE_BG_PALS, row)
+    ppu_fill_sp_defaults(mut p, ring)
+    p
+}
+
+/// Resolves Link's active SP0 3-color triplet (Ring swap + 4-phase i-frame flash + Clock shimmer).
+pub fn ppu_link_sp0(ring: u8, iframes: u16, clock_active: bool, frame_count: u64) -> [u8; 3] {
+    let slot: u64 = if iframes > 0u16 {
+        3u64 + (frame_count & 3u64)
+    } else if clock_active && (frame_count & 4u64) == 0u64 {
+        7u64
+    } else if ring == 0u8 {
+        0u64
+    } else if ring == 1u8 {
+        1u64
+    } else {
+        2u64
+    }
+    let b = slot * 3u64
+    [SP0_RING_PALS[b], SP0_RING_PALS[b + 1u64], SP0_RING_PALS[b + 2u64]]
+}
+
+/// Returns a 3-color sprite sub-palette row (0..7) directly from SPRITE_PALS.
+pub fn ppu_sprite_pal(row: u64) -> [u8; 3] {
+    let r = if row < 8u64 { row } else { 0u64 }
+    let b = r * 3u64
+    [SPRITE_PALS[b], SPRITE_PALS[b + 1u64], SPRITE_PALS[b + 2u64]]
+}

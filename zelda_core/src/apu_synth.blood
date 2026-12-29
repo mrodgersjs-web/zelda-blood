@@ -1,0 +1,336 @@
+namespace zelda.core
+
+// =========================================================================
+// Clean-Room NTSC 2A03 4-Channel Hardware Audio DSP (48,000 Hz, Zero-Alloc)
+// - Zero-drift exact rational NTSC clock: 596,591 / 16,000 CPU cyc/sample
+// - Pulse 1 (one's-comp sweep) & Pulse 2 (two's-comp sweep), 4 duties
+// - 32-step Triangle (CPU-rate, 1 octave down) + ultrasonic period < 2 mute
+// - 15-bit LFSR Noise (Mode 0: 32,767-step; Mode 1: 93-step), 16 NTSC periods
+// - Cycle-weighted boxcar transition averaging (eliminates aliasing screech)
+// - Exact nonlinear 2A03 DAC + 90 Hz HP + 14 kHz Bilinear LP + NaN/clamp guard
+// =========================================================================
+
+// 4 Authentic NES 2A03 Pulse Duty Waveforms (4 x 8 = 32 bytes in .rodata)
+// 0=12.5%, 1=25%, 2=50%, 3=75% (inverted 25%)
+pub const APU_DUTY_TABLE: [u8; 32] = [
+    0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8,
+    1u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+]
+
+// Exact 32-Step Quantized 2A03 Triangle Sequence (32 bytes in .rodata)
+pub const APU_TRI_TABLE: [u8; 32] = [
+    15u8, 14u8, 13u8, 12u8, 11u8, 10u8, 9u8, 8u8,
+    7u8,  6u8,  5u8,  4u8,  3u8,  2u8,  1u8, 0u8,
+    0u8,  1u8,  2u8,  3u8,  4u8,  5u8,  6u8, 7u8,
+    8u8,  9u8,  10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+]
+
+// Exact 16 NTSC 2A03 Noise Timer Periods in CPU Cycles (32 bytes in .rodata)
+pub const APU_NOISE_PERIODS_NTSC: [u16; 16] = [
+    4u16, 8u16, 16u16, 32u16, 64u16, 96u16, 128u16, 160u16,
+    202u16, 254u16, 380u16, 508u16, 762u16, 1016u16, 2034u16, 4068u16,
+]
+
+/// Exact zero-drift rational NTSC CPU cycle count for one 48 kHz output sample (37 or 38 cycles).
+@overflow(wrap)
+pub fn apu_next_sample_cpu_cycles(mut m: ApuMixerState) -> u16 {
+    let num: u32 = m.cyc_rem.to_u32() + APU_NTSC_NUM
+    let cyc: u32 = num / APU_NTSC_DEN
+    m.cyc_rem = (num % APU_NTSC_DEN).to_u16()
+    cyc.to_u16()
+}
+
+// --- Pulse 1 & Pulse 2 Channel Hardware ---
+
+/// Computes hardware sweep target period: Pulse 1 uses one's-complement (-delta - 1),
+/// Pulse 2 uses two's-complement (-delta).
+@overflow(wrap)
+pub fn apu_pulse_sweep_target(p: ApuPulseState) -> u16 {
+    let shift = p.sweep_shift & 7u8
+    let delta = p.period >> shift.to_u16()
+    if (p.sweep_flags & APU_SWEEP_NEGATE) != 0u8 {
+        let sub = if (p.sweep_flags & APU_SWEEP_PULSE1) != 0u8 { delta + 1u16 } else { delta }
+        if p.period > sub { p.period - sub } else { 0u16 }
+    } else {
+        p.period + delta
+    }
+}
+
+/// Hardware continuous mute check: disabled, length==0, period<8, or sweep target > 0x7FF.
+pub fn apu_pulse_is_muted(p: ApuPulseState) -> bool {
+    if (p.env_flags & APU_ENV_ENABLED) == 0u8 || p.length_cnt == 0u8 || p.period < 8u16 {
+        return true
+    }
+    apu_pulse_sweep_target(p) > 0x07FFu16
+}
+
+/// Returns current 4-bit Pulse DAC level (0..15) from constant volume or hardware envelope decay.
+pub fn apu_pulse_cur_vol(p: ApuPulseState) -> u8 {
+    if (p.env_flags & APU_ENV_CONST_VOL) != 0u8 {
+        p.env_vol & 15u8
+    } else {
+        p.env_decay & 15u8
+    }
+}
+
+/// 240 Hz quarter-frame envelope clock for Pulse 1 & 2.
+pub fn apu_pulse_clock_env(mut p: ApuPulseState) {
+    if (p.env_flags & APU_ENV_START) != 0u8 {
+        p.env_flags = p.env_flags & (0xFFu8 ^ APU_ENV_START)
+        p.env_decay = 15u8
+        p.env_div = p.env_vol & 15u8
+    } else if p.env_div > 0u8 {
+        p.env_div -= 1u8
+    } else {
+        p.env_div = p.env_vol & 15u8
+        if p.env_decay > 0u8 {
+            p.env_decay -= 1u8
+        } else if (p.env_flags & APU_ENV_LOOP) != 0u8 {
+            p.env_decay = 15u8
+        }
+    }
+}
+
+/// 120 Hz half-frame sweep & length-counter clock for Pulse 1 & 2.
+pub fn apu_pulse_clock_sweep_len(mut p: ApuPulseState) {
+    // Length counter (halted when ENV_LOOP is set)
+    if (p.env_flags & APU_ENV_LOOP) == 0u8 && p.length_cnt > 0u8 {
+        p.length_cnt -= 1u8
+    }
+    // Sweep unit
+    let target = apu_pulse_sweep_target(p)
+    let sweep_on = (p.sweep_flags & APU_SWEEP_ENABLE) != 0u8
+    if p.sweep_div == 0u8 && sweep_on && (p.sweep_shift & 7u8) > 0u8 && p.period >= 8u16 && target <= 0x07FFu16 {
+        p.period = target
+    }
+    if p.sweep_div == 0u8 || (p.sweep_flags & APU_SWEEP_RELOAD) != 0u8 {
+        p.sweep_div = p.sweep_period & 7u8
+        p.sweep_flags = p.sweep_flags & (0xFFu8 ^ APU_SWEEP_RELOAD)
+    } else {
+        p.sweep_div -= 1u8
+    }
+}
+
+/// Advances Pulse channel by `cpu_cycles` (37..38) with exact cycle-weighted averaging (0.0..15.0).
+@overflow(wrap)
+pub fn apu_pulse_step_sample(mut p: ApuPulseState, cpu_cycles: u16) -> f32 {
+    if cpu_cycles == 0u16 || apu_pulse_is_muted(p) {
+        return 0.0f32
+    }
+    let vol_u8 = apu_pulse_cur_vol(p)
+    if vol_u8 == 0u8 {
+        return 0.0f32
+    }
+    let step_cyc: u16 = (p.period + 1u16) << 1u16
+    let duty_base: u64 = (p.duty & 3u8).to_u64() << 3u64
+    // Fast path (~92% of samples): no duty transition inside this sample window
+    if p.timer_cnt > cpu_cycles {
+        p.timer_cnt -= cpu_cycles
+        let hi = APU_DUTY_TABLE[duty_base | (p.duty_step & 7u8).to_u64()]
+        return if hi != 0u8 { vol_u8.to_f32() } else { 0.0f32 }
+    }
+    // Transition path: exact cycle-weighted boxcar average eliminates high-frequency aliasing
+    let rem: u16 = cpu_cycles
+    let hi_cyc: u32 = 0u32
+    while rem > 0u16 {
+        let cur_t = if p.timer_cnt == 0u16 { step_cyc } else { p.timer_cnt }
+        let take = if rem < cur_t { rem } else { cur_t }
+        if APU_DUTY_TABLE[duty_base | (p.duty_step & 7u8).to_u64()] != 0u8 {
+            hi_cyc += take.to_u32()
+        }
+        rem -= take
+        if take >= cur_t {
+            p.timer_cnt = step_cyc
+            p.duty_step = (p.duty_step + 1u8) & 7u8
+        } else {
+            p.timer_cnt = cur_t - take
+        }
+    }
+    (hi_cyc.to_f32() / cpu_cycles.to_f32()) * vol_u8.to_f32()
+}
+
+// --- 32-Step Triangle Channel Hardware (CPU-Rate -> Exact 1 Octave Down) ---
+
+/// 240 Hz quarter-frame linear counter clock for Triangle.
+pub fn apu_tri_clock_linear(mut t: ApuTriangleState) {
+    if (t.flags & APU_TRI_RELOAD) != 0u8 {
+        t.linear_cnt = t.linear_reload
+    } else if t.linear_cnt > 0u8 {
+        t.linear_cnt -= 1u8
+    }
+    if (t.flags & APU_TRI_CONTROL) == 0u8 {
+        t.flags = t.flags & (0xFFu8 ^ APU_TRI_RELOAD)
+    }
+}
+
+/// 120 Hz half-frame length counter clock for Triangle.
+pub fn apu_tri_clock_length(mut t: ApuTriangleState) {
+    if (t.flags & APU_TRI_CONTROL) == 0u8 && t.length_cnt > 0u8 {
+        t.length_cnt -= 1u8
+    }
+}
+
+/// True when Triangle is disabled, silenced by counters, or ultrasonic-muted (period < 2).
+pub fn apu_tri_is_silenced(t: ApuTriangleState) -> bool {
+    (t.flags & APU_TRI_ENABLED) == 0u8 || t.linear_cnt == 0u8 || t.length_cnt == 0u8 || t.period < 2u16
+}
+
+/// Advances Triangle by `cpu_cycles` with cycle-weighted averaging; freezes step when silenced/ultrasonic.
+@overflow(wrap)
+pub fn apu_tri_step_sample(mut t: ApuTriangleState, cpu_cycles: u16) -> f32 {
+    if cpu_cycles == 0u16 || apu_tri_is_silenced(t) {
+        return APU_TRI_TABLE[(t.tri_step & 31u8).to_u64()].to_f32()
+    }
+    let step_cyc: u16 = t.period + 1u16
+    if t.timer_cnt > cpu_cycles {
+        t.timer_cnt -= cpu_cycles
+        return APU_TRI_TABLE[(t.tri_step & 31u8).to_u64()].to_f32()
+    }
+    let rem: u16 = cpu_cycles
+    let acc: u32 = 0u32
+    while rem > 0u16 {
+        let cur_t = if t.timer_cnt == 0u16 { step_cyc } else { t.timer_cnt }
+        let take = if rem < cur_t { rem } else { cur_t }
+        acc += take.to_u32() * APU_TRI_TABLE[(t.tri_step & 31u8).to_u64()].to_u32()
+        rem -= take
+        if take >= cur_t {
+            t.timer_cnt = step_cyc
+            t.tri_step = (t.tri_step + 1u8) & 31u8
+        } else {
+            t.timer_cnt = cur_t - take
+        }
+    }
+    acc.to_f32() / cpu_cycles.to_f32()
+}
+
+// --- 15-Bit LFSR Noise Channel Hardware (Mode 0: 32,767-step; Mode 1: 93-step) ---
+
+/// Advances 15-bit LFSR by 1 tick with zero-lock guard (lfsr == 0 -> 1).
+@overflow(wrap)
+pub fn apu_noise_step_lfsr(lfsr: u16, mode: u8) -> u16 {
+    let reg = if (lfsr & 0x7FFFu16) == 0u16 { 1u16 } else { lfsr & 0x7FFFu16 }
+    let tap = if mode != 0u8 { (reg >> 6u16) & 1u16 } else { (reg >> 1u16) & 1u16 }
+    let fb = (reg & 1u16) ^ tap
+    ((reg >> 1u16) | (fb << 14u16)) & 0x7FFFu16
+}
+
+/// 240 Hz quarter-frame envelope clock for Noise.
+pub fn apu_noise_clock_env(mut n: ApuNoiseState) {
+    if (n.env_flags & APU_ENV_START) != 0u8 {
+        n.env_flags = n.env_flags & (0xFFu8 ^ APU_ENV_START)
+        n.env_decay = 15u8
+        n.env_div = n.env_vol & 15u8
+    } else if n.env_div > 0u8 {
+        n.env_div -= 1u8
+    } else {
+        n.env_div = n.env_vol & 15u8
+        if n.env_decay > 0u8 {
+            n.env_decay -= 1u8
+        } else if (n.env_flags & APU_ENV_LOOP) != 0u8 {
+            n.env_decay = 15u8
+        }
+    }
+}
+
+/// 120 Hz half-frame length counter clock for Noise.
+pub fn apu_noise_clock_length(mut n: ApuNoiseState) {
+    if (n.env_flags & APU_ENV_LOOP) == 0u8 && n.length_cnt > 0u8 {
+        n.length_cnt -= 1u8
+    }
+}
+
+/// Advances 15-bit LFSR Noise by `cpu_cycles` with cycle-weighted boxcar averaging (0.0..15.0).
+@overflow(wrap)
+pub fn apu_noise_step_sample(mut n: ApuNoiseState, cpu_cycles: u16) -> f32 {
+    if cpu_cycles == 0u16 {
+        return 0.0f32
+    }
+    if (n.lfsr & 0x7FFFu16) == 0u16 {
+        n.lfsr = 1u16
+    }
+    let active = (n.env_flags & APU_ENV_ENABLED) != 0u8 && n.length_cnt > 0u8
+    let vol_u8: u8 = if !active {
+        0u8
+    } else if (n.env_flags & APU_ENV_CONST_VOL) != 0u8 {
+        n.env_vol & 15u8
+    } else {
+        n.env_decay & 15u8
+    }
+    let step_cyc = APU_NOISE_PERIODS_NTSC[(n.period_idx & 15u8).to_u64()]
+    if !active || vol_u8 == 0u8 {
+        // Still advance LFSR timer cleanly if needed? Keeping LFSR free-running avoids metallic lock!
+        if n.timer_cnt > cpu_cycles {
+            n.timer_cnt -= cpu_cycles
+        } else {
+            n.timer_cnt = step_cyc
+            n.lfsr = apu_noise_step_lfsr(n.lfsr, n.mode)
+        }
+        return 0.0f32
+    }
+    let rem: u16 = cpu_cycles
+    let hi_cyc: u32 = 0u32
+    while rem > 0u16 {
+        let cur_t = if n.timer_cnt == 0u16 { step_cyc } else { n.timer_cnt }
+        let take = if rem < cur_t { rem } else { cur_t }
+        // Authentic 2A03 convention: output active when bit 0 of LFSR == 0
+        if (n.lfsr & 1u16) == 0u16 {
+            hi_cyc += take.to_u32()
+        }
+        rem -= take
+        if take >= cur_t {
+            n.timer_cnt = step_cyc
+            n.lfsr = apu_noise_step_lfsr(n.lfsr, n.mode)
+        } else {
+            n.timer_cnt = cur_t - take
+        }
+    }
+    (hi_cyc.to_f32() / cpu_cycles.to_f32()) * vol_u8.to_f32()
+}
+
+// --- Exact Nonlinear 2A03 DAC Mixer & 90 Hz HP + 14 kHz Bilinear LP Filter Chain ---
+
+/// Exact NES 2A03 nonlinear DAC mixing equations (zero-guarded, unipolar [0.0, 0.6318]).
+pub fn apu_mix_nonlinear(p1: f32, p2: f32, tri: f32, noise: f32) -> f32 {
+    let p_sum = p1 + p2
+    let pulse_out: f32 = if p_sum <= 0.0f32 {
+        0.0f32
+    } else {
+        95.88f32 / (8128.0f32 / p_sum + 100.0f32)
+    }
+    let tnd_denom = tri / 8227.0f32 + noise / 12241.0f32
+    let tnd_out: f32 = if tnd_denom <= 0.0f32 {
+        0.0f32
+    } else {
+        159.79f32 / (1.0f32 / tnd_denom + 100.0f32)
+    }
+    pulse_out + tnd_out
+}
+
+/// Applies authentic 1st-order 90 Hz HP (DC removal) + 14 kHz Bilinear LP (Nyquist zero) +
+/// master gain + finite/clamp [-0.95, 0.95] safety guard.
+pub fn apu_filter_sample(mut m: ApuMixerState, raw: f32) -> f32 {
+    // 1. 90 Hz High-Pass Filter (removes unipolar DAC DC offset cleanly)
+    let hp_y_raw = APU_HP_ALPHA * (m.hp_prev_y + raw - m.hp_prev_x)
+    let hp_y = if std.f32.abs(hp_y_raw) < 1.0e-12f32 { 0.0f32 } else { hp_y_raw }
+    m.hp_prev_x = raw
+    m.hp_prev_y = hp_y
+
+    // 2. 14 kHz Bilinear Low-Pass Filter (true zero at 24 kHz Nyquist)
+    let lp_y_raw = APU_LP_B0 * (hp_y + m.lp_prev_x) - APU_LP_A1 * m.lp_prev_y
+    let lp_y = if std.f32.abs(lp_y_raw) < 1.0e-12f32 { 0.0f32 } else { lp_y_raw }
+    m.lp_prev_x = hp_y
+    m.lp_prev_y = lp_y
+
+    // 3. Master Gain + Bit-Safe Non-Finite Reset & [-0.95, 0.95] Clamp
+    let scaled = lp_y * APU_MASTER_GAIN
+    if !std.f32.is_finite(scaled) {
+        m.hp_prev_x = 0.0f32
+        m.hp_prev_y = 0.0f32
+        m.lp_prev_x = 0.0f32
+        m.lp_prev_y = 0.0f32
+        return 0.0f32
+    }
+    std.f32.clamp(scaled, -APU_OUTPUT_CLAMP, APU_OUTPUT_CLAMP)
+}

@@ -1,0 +1,1554 @@
+namespace zelda.core
+
+// =========================================================================
+// M2 Overworld Gameplay: Secrets, Puzzles, Traversal, Economy & Caves
+// Zero-alloc, deterministic, caps: [], Blood v0.0.25 compliant.
+// =========================================================================
+
+priv fn ow_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn ow_abs_i32(v: i32) -> i32 {
+    if v < 0i32 { -v } else { v }
+}
+
+/// Deterministic SplitMix64 PRNG step on GameState.rng_state (used by Money Making Game & drops).
+@overflow(wrap)
+pub fn rng_next_u32(mut g: GameState) -> u32 {
+    g.rng_state += 0x9E37_79B9_7F4A_7C15u64
+    let z = g.rng_state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    ((z ^ (z >> 31u64)) >> 32u64).to_u32()
+}
+
+pub fn clear_overworld_projectiles(mut g: GameState) {
+    let n = g.projectiles.len()
+    for i in 0u64..n {
+        g.projectiles[i] = ProjectileSlot {}
+    }
+    g.room.active_projectiles = 0u8
+}
+
+priv fn spawn_overworld_projectile(mut g: GameState, slot: ProjectileSlot) -> bool {
+    let n = g.projectiles.len()
+    for i in 0u64..n {
+        if !g.projectiles[i].active {
+            g.projectiles[i] = slot
+            if g.room.active_projectiles < 255u8 {
+                g.room.active_projectiles += 1u8
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn auto_equip_b_if_empty(mut g: GameState, b_slot_id: u8) {
+    if g.session.equipped_b == 0u8 && b_slot_id >= 1u8 && b_slot_id <= 8u8 {
+        g.session.equipped_b = b_slot_id
+    }
+}
+
+// =========================================================================
+// 1. Rupee Tick Lock State Machine (Edge Case #24)
+// =========================================================================
+
+pub fn effective_rupees(g: GameState) -> u8 {
+    let raw = g.session.rupees.to_i32() + g.player.rupee_delta_pending.to_i32()
+    if raw < 0i32 { 0u8 } else if raw > 255i32 { 255u8 } else { raw.to_u8() }
+}
+
+pub fn is_rupee_tick_active(g: GameState) -> bool {
+    g.player.rupee_delta_pending != 0i16
+}
+
+pub fn queue_rupee_delta(mut g: GameState, delta: i16) {
+    let eff = g.session.rupees.to_i32() + g.player.rupee_delta_pending.to_i32() + delta.to_i32()
+    let clamped = ow_clamp_i32(eff, 0i32, 255i32)
+    g.player.rupee_target = clamped.to_u8()
+    g.player.rupee_delta_pending = (clamped - g.session.rupees.to_i32()).to_i16()
+    g.player.rupee_display = g.session.rupees
+    g.player.rupee_tick_timer = 0u8
+}
+
+pub fn flush_rupee_tick(mut g: GameState) {
+    if g.player.rupee_delta_pending != 0i16 {
+        let final_r = effective_rupees(g)
+        g.session.rupees = final_r
+        g.player.rupee_display = final_r
+        g.player.rupee_target = final_r
+        g.player.rupee_delta_pending = 0i16
+        g.player.rupee_tick_timer = 0u8
+    }
+}
+
+/// Steps animated rupee wallet (+/-1 every 2 gameplay frames, clamped [0, 255], SfxId.RupeeTick).
+pub fn step_rupee_tick(mut g: GameState) {
+    if g.player.rupee_delta_pending == 0i16 {
+        g.player.rupee_display = g.session.rupees
+        g.player.rupee_target = g.session.rupees
+        g.player.rupee_tick_timer = 0u8
+        return
+    }
+    g.player.rupee_tick_timer += 1u8
+    if g.player.rupee_tick_timer < RUPEE_TICK_INTERVAL {
+        return
+    }
+    g.player.rupee_tick_timer = 0u8
+    if g.player.rupee_delta_pending > 0i16 {
+        if g.session.rupees < MAX_RUPEES {
+            g.session.rupees += 1u8
+        }
+        g.player.rupee_delta_pending -= 1i16
+        if g.session.rupees == MAX_RUPEES {
+            g.player.rupee_delta_pending = 0i16
+        }
+    } else {
+        if g.session.rupees > 0u8 {
+            g.session.rupees -= 1u8
+        }
+        g.player.rupee_delta_pending += 1i16
+        if g.session.rupees == 0u8 {
+            g.player.rupee_delta_pending = 0i16
+        }
+    }
+    g.player.rupee_display = g.session.rupees
+    audio_trigger_sfx(mut g, .RupeeTick)
+}
+
+// =========================================================================
+// 2. All 6 Overworld Secret Reveal Triggers & M4 Statue Wake Seam
+// =========================================================================
+
+/// Clean M4 combat seam called when a non-secret Armos statue or Graveyard stone is pushed.
+pub fn on_overworld_statue_wake(mut g: GameState, tile_idx: u8, is_grave: bool) {
+    g.overworld.wake_event_kind = if is_grave { WAKE_EVENT_GHINI } else { WAKE_EVENT_ARMOS }
+    g.overworld.wake_event_tile = tile_idx
+    spawn_overworld_statue_wake(mut g, tile_idx, is_grave)
+}
+
+/// Single source-of-truth secret reveal trigger for all 6 OverworldSecret kinds.
+/// Callable by M2 live inputs/projectiles AND M4 full combat weapons without changing M2!
+pub fn try_reveal_overworld_secret(
+    mut g: GameState,
+    trigger: OverworldSecret,
+    target_tx: u8,
+    target_ty: u8,
+) -> bool {
+    if !(g.flow.mode is .Overworld) || g.room.dungeon_id != 0u8 || (trigger is .None) {
+        return false
+    }
+    let screen_id = g.room.screen_id
+    if screen_id >= 128u8 {
+        return false
+    }
+    let desc = overworld_screen_desc(g.session.quest, screen_id)
+    if desc.secret != trigger {
+        return false
+    }
+    if g.working_slot[0u64].has_overworld_secret(screen_id) {
+        return false
+    }
+
+    match trigger {
+        .PushBraceletRock => {
+            if (g.session.passives_bitmask & PASSIVE_BIT_BRACELET) == 0u8 {
+                return false
+            }
+            if target_tx != desc.secret_tx || target_ty != desc.secret_ty {
+                return false
+            }
+        }
+        .PlayRecorder => {
+            // Screen-wide trigger (drains pond or reveals stairs anywhere on screen)
+        }
+        .BombWall => {
+            // 3x3 metatile Chebyshev blast AoE
+            let adx = ow_abs_i32(target_tx.to_i32() - desc.secret_tx.to_i32())
+            let ady = ow_abs_i32(target_ty.to_i32() - desc.secret_ty.to_i32())
+            if adx > 1i32 || ady > 1i32 {
+                return false
+            }
+        }
+        .BurnBush | .PushArmos | .PushGrave => {
+            if target_tx != desc.secret_tx || target_ty != desc.secret_ty {
+                return false
+            }
+        }
+        .None => {
+            return false
+        }
+    }
+
+    // Persist secret bit in working_slot.overworld_secrets[16], re-materialize single source of truth
+    g.working_slot[0u64].set_overworld_secret(screen_id)
+    materialize_overworld_tiles(g.session.quest, screen_id, true, mut g.room_tiles.view_of_mut())
+    refresh_overworld_active_tiles(mut g, screen_id, true)
+    g.overworld.secret_flash_timer = 18u8
+    g.overworld.last_secret_screen = screen_id
+    audio_trigger_sfx(mut g, .SecretChime)
+    true
+}
+
+// =========================================================================
+// 3. Edge Case #15 Recorder Whirlwind Warp & M2 B-Item Hooks
+// =========================================================================
+
+/// Pure directional Recorder warp target selector (Edge Case #15):
+/// Always targets First Quest dungeon screens 1..8 (OW_RECORDER_WARP_SCREENS) in BOTH Q1 and Q2!
+/// Facing Up/Right advances forward (1..8); Down/Left steps backward (8..1).
+pub fn resolve_recorder_warp_target(triforce_mask: u16, current_idx: u8, dir: Direction) -> Option<(u8, u8)> {
+    let bits = (triforce_mask & TRIFORCE_ALL_8_MASK).to_u8()
+    if bits == 0u8 {
+        return .None
+    }
+    let forward = dir is .Up | .Right
+    if forward {
+        if current_idx == 0u8 || current_idx > 8u8 {
+            for k in 0u8..8u8 {
+                if (bits & (1u8 << k)) != 0u8 {
+                    return .Some((k + 1u8, OW_RECORDER_WARP_SCREENS[k.to_u64()]))
+                }
+            }
+        } else {
+            for step in 1u8..=8u8 {
+                let k = (current_idx - 1u8 + step) & 7u8
+                if (bits & (1u8 << k)) != 0u8 {
+                    return .Some((k + 1u8, OW_RECORDER_WARP_SCREENS[k.to_u64()]))
+                }
+            }
+        }
+    } else {
+        if current_idx == 0u8 || current_idx > 8u8 {
+            for step in 0u8..8u8 {
+                let k = 7u8 - step
+                if (bits & (1u8 << k)) != 0u8 {
+                    return .Some((k + 1u8, OW_RECORDER_WARP_SCREENS[k.to_u64()]))
+                }
+            }
+        } else {
+            for step in 1u8..=8u8 {
+                let k = (current_idx - 1u8 + 8u8 - step) & 7u8
+                if (bits & (1u8 << k)) != 0u8 {
+                    return .Some((k + 1u8, OW_RECORDER_WARP_SCREENS[k.to_u64()]))
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn finish_recorder_warp(mut g: GameState, dest_screen: u8, new_idx: u8) {
+    drops_on_recorder_warp(mut g)
+    clear_combat_entities(mut g)
+    let idx0 = if new_idx >= 1u8 && new_idx <= 8u8 { new_idx - 1u8 } else { 0u8 }
+    let (want_sid, lx, ly) = recorder_warp_target(idx0)
+    let sid = if dest_screen < 128u8 { dest_screen } else { want_sid }
+    g.flow.mode = .Overworld
+    g.room.dungeon_id = 0u8
+    g.room.screen_id = sid
+    g.player.clock_active = false
+    g.player.candle_used_on_screen = false
+    g.player.knockback_frames = 0u8
+    g.player.on_raft = false
+    g.player.on_ladder = false
+    g.player.use_item_timer = 0u8
+    g.overworld.lost_woods_step = 0u8
+    g.overworld.lost_hills_step = 0u8
+    g.overworld.recorder_warp_idx = new_idx
+    load_room_layout(mut g, 0u8, sid)
+    g.player.set_pos_px(lx, ly)
+    g.player.dir = .Down
+    g.player.prev_move_dir = .Down
+    audio_trigger_sfx(mut g, .Stairs)
+}
+
+/// Plays the Recorder on the Overworld: reveals an unrevealed PlayRecorder secret first
+/// (never warping away on a reveal play), or triggers Edge Case #15 directional Whirlwind Warp.
+pub fn play_recorder_overworld(mut g: GameState) -> bool {
+    if try_reveal_overworld_secret(mut g, .PlayRecorder, 0u8, 0u8) {
+        return true
+    }
+    // Check if a Whirlwind is already active (mid-flight re-press skips extra dungeons!)
+    let n = g.projectiles.len()
+    for i in 0u64..n {
+        if g.projectiles[i].active && (g.projectiles[i].kind is .Whirlwind) {
+            let cur_idx = g.projectiles[i].state
+            if resolve_recorder_warp_target(g.session.triforce_mask, cur_idx, g.player.dir) is .Some((next_idx, dest_sid)) {
+                g.projectiles[i].state = next_idx
+                g.projectiles[i].aux = dest_sid.to_u16()
+                g.projectiles[i].x_fp = 0i32
+                g.projectiles[i].timer = WHIRLWIND_FRAMES
+                g.overworld.recorder_warp_idx = next_idx
+                audio_trigger_sfx(mut g, .TextBlip)
+                return true
+            }
+            return false
+        }
+    }
+    if resolve_recorder_warp_target(g.session.triforce_mask, g.overworld.recorder_warp_idx, g.player.dir) is .Some((next_idx, dest_sid)) {
+        let whirl = ProjectileSlot {
+            active: true
+            kind: .Whirlwind
+            from_player: true
+            dir: .Right
+            x_fp: 0i32
+            y_fp: g.player.y_fp
+            vx_fp: WHIRLWIND_SPEED_FP
+            vy_fp: 0i16
+            timer: WHIRLWIND_FRAMES
+            state: next_idx
+            damage: 0u8
+            aux: dest_sid.to_u16()
+            pad: 0u16
+        }
+        if spawn_overworld_projectile(mut g, whirl) {
+            g.overworld.recorder_warp_idx = next_idx
+            audio_trigger_sfx(mut g, .TextBlip)
+            return true
+        }
+    }
+    false
+}
+
+// M4 Note: Unified A-button Sword/Beam, all 8 B-items, and projectiles live in items.blood & combat.blood.
+
+// =========================================================================
+// 4. Overworld Push Probe (Armos, Graves, Power Bracelet Rocks)
+// =========================================================================
+
+priv fn probe_pushable_tile(tiles: [u8], px: i32, py: i32, dir: Direction) -> Option<(u8, u8, TileKind)> {
+    if tiles.len() < ROOM_TILE_COUNT {
+        return .None
+    }
+    let statue_id = TileKind.Statue.to_u8()
+    let push_id = TileKind.PushBlock.to_u8()
+
+    for k in 0i32..3i32 {
+        let probe_x: i32 = match dir {
+            .Left => px - 1i32
+            .Right => px + 16i32
+            .Up | .Down => match k {
+                0i32 => px + 8i32
+                1i32 => px + 2i32
+                _ => px + 13i32
+            }
+        }
+        let probe_y: i32 = match dir {
+            .Up => py + 7i32
+            .Down => py + 16i32
+            .Left | .Right => match k {
+                0i32 => py + 12i32
+                1i32 => py + 9i32
+                _ => py + 14i32
+            }
+        }
+        if probe_x < 0i32 || probe_x >= 256i32 || probe_y < PLAYFIELD_Y_I32 || probe_y >= 240i32 {
+            continue
+        }
+        let tx = (probe_x / 16i32).to_u8()
+        let ty = ((probe_y - PLAYFIELD_Y_I32) / 16i32).to_u8()
+        let tid = tiles[ty.to_u64() * 16u64 + tx.to_u64()]
+        if tid == statue_id {
+            return .Some((tx, ty, .Statue))
+        }
+        if tid == push_id {
+            return .Some((tx, ty, .PushBlock))
+        }
+    }
+    .None
+}
+
+/// Called from player.blood when Link is blocked flush along want_dir in GameMode.Overworld.
+pub fn step_overworld_push(mut g: GameState, want_dir: Direction) {
+    if !(g.flow.mode is .Overworld) || g.room.dungeon_id != 0u8 || g.player.on_raft {
+        g.overworld.push_tile = 255u8
+        g.overworld.push_timer = 0u8
+        return
+    }
+    let found = probe_pushable_tile(g.room_tiles.view_of(), g.player.x_px(), g.player.y_px(), want_dir)
+    let .Some((tx, ty, tk)) = found else {
+        g.overworld.push_tile = 255u8
+        g.overworld.push_timer = 0u8
+        return
+    }
+    if tk is .PushBlock {
+        // Strictly gated on Power Bracelet (blocked harmlessly if unowned!)
+        if (g.session.passives_bitmask & PASSIVE_BIT_BRACELET) == 0u8 {
+            g.overworld.push_tile = 255u8
+            g.overworld.push_timer = 0u8
+            return
+        }
+    }
+    let tile_idx = ty * 16u8 + tx
+    if g.overworld.push_tile == tile_idx {
+        if g.overworld.push_timer < 255u8 {
+            g.overworld.push_timer += 1u8
+        }
+    } else {
+        g.overworld.push_tile = tile_idx
+        g.overworld.push_timer = 1u8
+    }
+    if g.overworld.push_timer < PUSH_SECRET_FRAMES {
+        return
+    }
+    g.overworld.push_tile = 255u8
+    g.overworld.push_timer = 0u8
+
+    if tk is .PushBlock {
+        let _ = try_reveal_overworld_secret(mut g, .PushBraceletRock, tx, ty)
+    } else {
+        let desc = overworld_screen_desc(g.session.quest, g.room.screen_id)
+        let is_grave = (g.overworld.biome is .Graveyard) || (desc.secret is .PushGrave)
+        if is_grave {
+            if !try_reveal_overworld_secret(mut g, .PushGrave, tx, ty) {
+                on_overworld_statue_wake(mut g, tile_idx, true)
+            }
+        } else {
+            if !try_reveal_overworld_secret(mut g, .PushArmos, tx, ty) {
+                g.room_tiles[tile_idx.to_u64()] = TileKind.Floor.to_u8()
+                audio_trigger_sfx(mut g, .DoorUnlock)
+            }
+            on_overworld_statue_wake(mut g, tile_idx, false)
+        }
+    }
+}
+
+// =========================================================================
+// 5. Lost Woods (B-7), Lost Hills (L-2) & Eastmost Peninsula (P-2 -> P-1)
+// =========================================================================
+
+/// Pure Overworld screen-exit resolver (zero side effects; called by resolve_exit_screen).
+pub fn resolve_overworld_exit_screen(g: GameState, dir: Direction) -> Option<u8> {
+    let sid = g.room.screen_id
+    if sid == SCREEN_B7 {
+        // Lost Woods B-7: N(0->1), W(1->2), S(2->3), W(3->exit A-7); E & non-step2 S exit cleanly
+        return match dir {
+            .Right => .Some(98u8) // C-7
+            .Up => .Some(SCREEN_B7)
+            .Down => if g.overworld.lost_woods_step == 2u8 { .Some(SCREEN_B7) } else { .Some(113u8) } // B-8
+            .Left => if g.overworld.lost_woods_step == 3u8 { .Some(SCREEN_A7) } else { .Some(SCREEN_B7) }
+        }
+    }
+    if sid == SCREEN_L2 {
+        // Lost Hills L-2: N x 4 -> L-1 (steps 0,1,2 loop L-2; step 3 exits N to L-1)
+        return match dir {
+            .Up => if g.overworld.lost_hills_step >= 3u8 { .Some(SCREEN_L1) } else { .Some(SCREEN_L2) }
+            .Down => .Some(43u8) // L-3
+            .Left => .Some(SCREEN_K2)
+            .Right => .Some(28u8) // M-2
+        }
+    }
+    // Standard 16x8 grid bounds (Eastmost P-2 -> P-1 walks North through DoorWalkThrough at (7..=8, 0))
+    let col = sid & 15u8
+    let row = (sid >> 4u8) & 7u8
+    match dir {
+        .Left => if col > 0u8 { .Some(sid - 1u8) } else { .None }
+        .Right => if col < 15u8 { .Some(sid + 1u8) } else { .None }
+        .Up => if row > 0u8 { .Some(sid - 16u8) } else { .None }
+        .Down => if row < 7u8 { .Some(sid + 16u8) } else { .None }
+    }
+}
+
+/// Commits Lost Woods / Lost Hills step counters strictly when start_scroll fires on Overworld.
+pub fn commit_overworld_exit_puzzle(mut g: GameState, from_screen: u8, dir: Direction) {
+    if from_screen == SCREEN_B7 {
+        g.overworld.lost_woods_step = match (g.overworld.lost_woods_step, dir) {
+            (0u8, .Up) => 1u8
+            (1u8, .Left) => 2u8
+            (2u8, .Down) => 3u8
+            _ => 0u8
+        }
+        g.overworld.lost_hills_step = 0u8
+    } else if from_screen == SCREEN_L2 {
+        g.overworld.lost_hills_step = match (g.overworld.lost_hills_step, dir) {
+            (0u8, .Up) => 1u8
+            (1u8, .Up) => 2u8
+            (2u8, .Up) => 3u8
+            _ => 0u8
+        }
+        g.overworld.lost_woods_step = 0u8
+    } else {
+        g.overworld.lost_woods_step = 0u8
+        g.overworld.lost_hills_step = 0u8
+    }
+}
+
+// =========================================================================
+// 6. Fairy Fountains, Raft Docks (Edge Case #17) & Stepladder (Edge Case #22)
+// =========================================================================
+
+priv fn step_overworld_fairy_fountain(mut g: GameState) {
+    if !is_fairy_fountain_screen(g.session.quest, g.room.screen_id) {
+        return
+    }
+    // Reconciled pond tiles (6..=9, 2..=3) -> x=96..159, y=96..127; 1-tile shore ring:
+    let lx = g.player.x_px() + 8i32
+    let ly = g.player.y_px() + 12i32
+    let near_pond = lx >= 80i32 && lx <= 176i32 && ly >= 80i32 && ly <= 176i32
+    if near_pond
+        && (g.player.hp_half < g.player.max_hp_half
+            || g.player.sword_cursed_perm
+            || g.player.sword_curse_timer > 0u16)
+    {
+        g.player.hp_half = g.player.max_hp_half
+        g.player.dmg_frac = 0u8
+        g.player.sword_cursed_perm = false
+        g.player.sword_curse_timer = 0u16
+        g.overworld.fairy_heal_timer = 24u8
+        audio_trigger_sfx(mut g, .HeartRefillChime)
+    }
+}
+
+/// Returns true iff (tx, ty) is a standalone single Raft Dock tile (strictly rejects double docks like G-6!).
+pub fn is_single_raft_dock(tiles: [u8], tx: u8, ty: u8) -> bool {
+    if tiles.len() < ROOM_TILE_COUNT || tx >= 16u8 || ty >= 11u8 {
+        return false
+    }
+    let dock_id = TileKind.Dock.to_u8()
+    let row_base = ty.to_u64() * 16u64
+    if tiles[row_base + tx.to_u64()] != dock_id {
+        return false
+    }
+    let left_is_dock = tx > 0u8 && tiles[row_base + (tx - 1u8).to_u64()] == dock_id
+    let right_is_dock = tx < 15u8 && tiles[row_base + (tx + 1u8).to_u64()] == dock_id
+    !left_is_dock && !right_is_dock
+}
+
+/// Reconciled bidirectional Raft routes returning (dest_screen, safe_land_tx, safe_land_ty).
+pub fn lookup_raft_route(screen_id: u8, dir: Direction) -> Option<(u8, u8, u8)> {
+    match (screen_id, dir) {
+        (85u8, .Up) => .Some((SCREEN_F5, 7u8, 8u8))   // F-6 -> F-5, dry landing (7,8) y=192
+        (69u8, .Down) => .Some((SCREEN_F6, 7u8, 2u8)) // F-5 -> F-6, dry landing (7,2) y=96
+        (63u8, .Up) => .Some((SCREEN_P3, 7u8, 8u8))   // P-4 -> P-3, dry landing (7,8) y=192
+        (47u8, .Down) => .Some((SCREEN_P4, 7u8, 2u8)) // P-3 -> P-4, dry landing (7,2) y=96
+        _ => .None
+    }
+}
+
+/// Edge Case #17: Returns true iff (tx, ty) is within the arrival dock safe no-spawn zone.
+pub fn is_raft_safe_zone(g: GameState, tx: u8, ty: u8) -> bool {
+    if g.room.screen_id != g.overworld.safe_dock_screen || g.overworld.safe_dock_tile >= 176u8 {
+        return false
+    }
+    let stx = (g.overworld.safe_dock_tile & 15u8).to_i32()
+    let sty = (g.overworld.safe_dock_tile >> 4u8).to_i32()
+    ow_abs_i32(tx.to_i32() - stx) <= 1i32 && ow_abs_i32(ty.to_i32() - sty) <= 1i32
+}
+
+/// Attempts to launch Link onto the Raft when pressing Up/Down into Water from a single Raft Dock.
+pub fn try_launch_raft(mut g: GameState, want_dir: Direction) -> bool {
+    if !(g.flow.mode is .Overworld)
+        || g.room.dungeon_id != 0u8
+        || g.player.on_raft
+        || g.overworld.raft_cooldown > 0u8
+        || (g.session.passives_bitmask & PASSIVE_BIT_RAFT) == 0u8
+    {
+        return false
+    }
+    if !(want_dir is .Up | .Down) {
+        return false
+    }
+    let exits = overworld_exits(g.room.screen_id)
+    if (exits & (OW_EXIT_RAFT_N | OW_EXIT_RAFT_S)) == 0u8 {
+        return false
+    }
+    let cur_tx = ow_clamp_i32((g.player.x_px() + 8i32) / 16i32, 0i32, 15i32).to_u8()
+    let cur_ty = ow_clamp_i32((g.player.y_px() + 12i32 - PLAYFIELD_Y_I32) / 16i32, 0i32, 10i32).to_u8()
+    if !is_single_raft_dock(g.room_tiles.view_of(), cur_tx, cur_ty) {
+        return false
+    }
+    let ahead_ty_i32 = cur_ty.to_i32() + want_dir.dy()
+    if ahead_ty_i32 < 0i32 || ahead_ty_i32 >= 11i32 {
+        return false
+    }
+    let ahead_tid = g.room_tiles[ahead_ty_i32.to_u64() * 16u64 + cur_tx.to_u64()]
+    if ahead_tid != TileKind.Water.to_u8() {
+        return false
+    }
+    let route = lookup_raft_route(g.room.screen_id, want_dir)
+    let .Some((dest_screen, land_tx, land_ty)) = route else {
+        return false
+    }
+
+    g.player.x_fp = (cur_tx.to_i32() * 16i32) << FP_SHIFT
+    g.player.on_raft = true
+    g.player.on_ladder = false
+    g.player.raft_dir = want_dir
+    g.player.dir = want_dir
+    g.player.moving = true
+    g.overworld.raft_dest_screen = dest_screen
+    g.overworld.raft_target_y_px = (PLAYFIELD_Y_I32 + land_ty.to_i32() * 16i32).to_u8()
+    g.overworld.safe_dock_screen = dest_screen
+    g.overworld.safe_dock_tile = land_ty * 16u8 + land_tx
+    audio_trigger_sfx(mut g, .Stairs)
+    true
+}
+
+/// Smoothly auto-sails Link across a Raft route, scrolling across the screen edge and landing on dry Floor.
+pub fn step_overworld_raft(mut g: GameState) {
+    if !g.player.on_raft {
+        return
+    }
+    g.player.dir = g.player.raft_dir
+    g.player.moving = true
+    let dy_fp = g.player.raft_dir.dy() * RAFT_SPEED_FP
+    let ny_fp = g.player.y_fp + dy_fp
+
+    if g.room.screen_id != g.overworld.raft_dest_screen {
+        let hit_edge = match g.player.raft_dir {
+            .Up => ny_fp < LINK_MIN_Y_FP
+            .Down => ny_fp > LINK_MAX_Y_FP
+            _ => true
+        }
+        if hit_edge {
+            start_scroll(mut g, g.player.raft_dir, g.overworld.raft_dest_screen)
+        } else {
+            g.player.y_fp = ny_fp
+        }
+    } else {
+        let target_y_fp = g.overworld.raft_target_y_px.to_i32() << FP_SHIFT
+        let reached = match g.player.raft_dir {
+            .Up => ny_fp <= target_y_fp
+            .Down => ny_fp >= target_y_fp
+            _ => true
+        }
+        if reached {
+            g.player.y_fp = target_y_fp
+            g.player.on_raft = false
+            g.player.moving = false
+            g.overworld.raft_cooldown = RAFT_COOLDOWN_FRAMES
+        } else {
+            g.player.y_fp = ny_fp
+        }
+    }
+}
+
+/// Variant of collides_terrain that treats one single Stepladder bridge tile (bridge_tx, bridge_ty) as SOLID_NONE.
+pub fn collides_terrain_with_bridge(tiles: [u8], px: i32, py: i32, bridge_tx: u64, bridge_ty: u64) -> bool {
+    if tiles.len() < ROOM_TILE_COUNT {
+        return false
+    }
+    let lx0 = px
+    let lx1 = px + 15i32
+    let ly0 = py + LINK_TERRAIN_BOX_Y_OFF - PLAYFIELD_Y_I32
+    let ly1 = py + 15i32 - PLAYFIELD_Y_I32
+    if lx1 < 0i32 || lx0 >= 256i32 || ly1 < 0i32 || ly0 >= 176i32 {
+        return false
+    }
+    let cx0 = if lx0 < 0i32 { 0i32 } else { lx0 }
+    let cx1 = if lx1 > 255i32 { 255i32 } else { lx1 }
+    let cy0 = if ly0 < 0i32 { 0i32 } else { ly0 }
+    let cy1 = if ly1 > 175i32 { 175i32 } else { ly1 }
+
+    let qx0 = (cx0 >> 3i32).to_u64()
+    let qx1 = (cx1 >> 3i32).to_u64()
+    let qy0 = (cy0 >> 3i32).to_u64()
+    let qy1 = (cy1 >> 3i32).to_u64()
+
+    for qy in qy0..=qy1 {
+        let ty = qy >> 1u64
+        let qy_bit = (qy & 1u64) << 1u64
+        for qx in qx0..=qx1 {
+            let tx = qx >> 1u64
+            if tx == bridge_tx && ty == bridge_ty {
+                continue
+            }
+            let quad_bit = (qy_bit | (qx & 1u64)).to_u8()
+            let mask = tile_solidity_mask(tiles[ty * 16u64 + tx])
+            if (mask & (1u8 << quad_bit)) != 0u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Fast-path collision wrapper that leaves collides_terrain() 100% untouched when !on_ladder.
+pub fn collides_terrain_for_player(g: GameState, px: i32, py: i32) -> bool {
+    if !g.player.on_ladder {
+        return collides_terrain(g.room_tiles.view_of(), px, py)
+    }
+    let btx = (g.player.ladder_x / 16u16).to_u64()
+    let bty = ((g.player.ladder_y.to_i32() - PLAYFIELD_Y_I32) / 16i32).to_u64()
+    collides_terrain_with_bridge(g.room_tiles.view_of(), px, py, btx, bty)
+}
+
+/// Edge Case #22: Strictly bridges a 1-tile Water/Pit chasm only (refuses >= 2-tile water gaps!).
+pub fn try_deploy_ladder(mut g: GameState, want_dir: Direction, cand_x_fp: i32, cand_y_fp: i32) -> bool {
+    if (g.session.passives_bitmask & PASSIVE_BIT_LADDER) == 0u8
+        || g.player.on_ladder
+        || g.player.on_raft
+        || !(g.flow.mode is .Overworld | .Dungeon)
+    {
+        return false
+    }
+    let px = g.player.x_px()
+    let py = g.player.y_px()
+    let probe_x: i32 = match want_dir {
+        .Left => px - 1i32
+        .Right => px + 16i32
+        .Up | .Down => px + 8i32
+    }
+    let probe_y: i32 = match want_dir {
+        .Up => py + 7i32
+        .Down => py + 16i32
+        .Left | .Right => py + 12i32
+    }
+    if probe_x < 0i32 || probe_x >= 256i32 || probe_y < PLAYFIELD_Y_I32 || probe_y >= 240i32 {
+        return false
+    }
+    let wt_tx = probe_x / 16i32
+    let wt_ty = (probe_y - PLAYFIELD_Y_I32) / 16i32
+    let wt_tk = TileKind.from_u8_or_wall(g.room_tiles[wt_ty.to_u64() * 16u64 + wt_tx.to_u64()])
+    if !wt_tk.is_ladder_bridgeable() {
+        return false
+    }
+
+    // Strict 1-tile chasm verification: opposite bank MUST be walkable SOLID_NONE!
+    let far_tx = wt_tx + want_dir.dx()
+    let far_ty = wt_ty + want_dir.dy()
+    if far_tx < 0i32 || far_tx >= 16i32 || far_ty < 0i32 || far_ty >= 11i32 {
+        return false
+    }
+    let far_mask = tile_solidity_mask(g.room_tiles[far_ty.to_u64() * 16u64 + far_tx.to_u64()])
+    if far_mask != SOLID_NONE {
+        return false
+    }
+
+    // Vertical crossing alignment polish when Link is odd-8px straddling two columns
+    let test_x_fp = cand_x_fp
+    if want_dir.is_vertical() && (px & 15i32) != 0i32 {
+        let aligned_x = wt_tx * 16i32
+        if !collides_terrain(g.room_tiles.view_of(), aligned_x, py) {
+            test_x_fp = aligned_x << FP_SHIFT
+        }
+    }
+
+    if collides_terrain_with_bridge(
+        g.room_tiles.view_of(),
+        test_x_fp >> FP_SHIFT,
+        cand_y_fp >> FP_SHIFT,
+        wt_tx.to_u64(),
+        wt_ty.to_u64(),
+    ) {
+        return false
+    }
+
+    g.player.on_ladder = true
+    g.player.ladder_x = (wt_tx * 16i32).to_u16()
+    g.player.ladder_y = (PLAYFIELD_Y_I32 + wt_ty * 16i32).to_u16()
+    g.overworld.ladder_dir = want_dir
+    g.player.x_fp = test_x_fp
+    g.player.y_fp = cand_y_fp
+    true
+}
+
+/// Automatically dismounts Stepladder once Link's 16x8 feet fully leave the bridged tile.
+pub fn update_ladder_dismount(mut g: GameState) {
+    if !g.player.on_ladder {
+        return
+    }
+    let lx0 = g.player.x_px()
+    let lx1 = lx0 + 15i32
+    let ly0 = g.player.y_px() + LINK_TERRAIN_BOX_Y_OFF
+    let ly1 = g.player.y_px() + 15i32
+    let bx0 = g.player.ladder_x.to_i32()
+    let bx1 = bx0 + 15i32
+    let by0 = g.player.ladder_y.to_i32()
+    let by1 = by0 + 15i32
+    let overlaps = lx0 <= bx1 && lx1 >= bx0 && ly0 <= by1 && ly1 >= by0
+    if !overlaps {
+        g.player.on_ladder = false
+    }
+}
+
+// =========================================================================
+// 7. Direct Overworld Pickups (P-6 5th HC & E-3 Power Bracelet)
+// =========================================================================
+
+priv fn step_overworld_direct_pickups(mut g: GameState) {
+    let lx = g.player.x_px() + 8i32
+    let ly = g.player.y_px() + 12i32
+
+    // P-6 (95): 5th Direct Overworld Heart Container across 1-tile Stepladder chasm
+    if g.overworld.active_hc_tile < 176u8 {
+        let htx = (g.overworld.active_hc_tile & 15u8).to_i32()
+        let hty = (g.overworld.active_hc_tile >> 4u8).to_i32()
+        let hx = htx * 16i32 + 8i32
+        let hy = PLAYFIELD_Y_I32 + hty * 16i32 + 8i32
+        if ow_abs_i32(lx - hx) <= 10i32 && ow_abs_i32(ly - hy) <= 10i32 {
+            g.working_slot[0u64].overworld_hc_taken |= OW_HC_BIT_P6_DIRECT
+            if g.player.max_hp_half + 2u8 <= MAX_HP_HALF {
+                g.player.max_hp_half += 2u8
+            } else {
+                g.player.max_hp_half = MAX_HP_HALF
+            }
+            if g.player.hp_half + 2u8 <= g.player.max_hp_half {
+                g.player.hp_half += 2u8
+            } else {
+                g.player.hp_half = g.player.max_hp_half
+            }
+            g.overworld.active_hc_tile = 255u8
+            audio_trigger_sfx(mut g, .SecretChime)
+        }
+    }
+
+    // E-3 (36): Power Bracelet revealed beneath NE Armos (11, 3)
+    if g.overworld.active_bracelet_tile < 176u8 {
+        let btx = (g.overworld.active_bracelet_tile & 15u8).to_i32()
+        let bty = (g.overworld.active_bracelet_tile >> 4u8).to_i32()
+        let bx = btx * 16i32 + 8i32
+        let by = PLAYFIELD_Y_I32 + bty * 16i32 + 8i32
+        if ow_abs_i32(lx - bx) <= 10i32 && ow_abs_i32(ly - by) <= 10i32 {
+            g.session.passives_bitmask |= PASSIVE_BIT_BRACELET
+            g.working_slot[0u64].overworld_global_flags |= OW_FLAG_BRACELET_TAKEN
+            g.working_slot[0u64].set_overworld_misc(SCREEN_E3)
+            g.overworld.active_bracelet_tile = 255u8
+            audio_trigger_sfx(mut g, .PickupItemSmall)
+        }
+    }
+}
+
+// =========================================================================
+// 8. Overworld Caves, All 4 Shop Tiers, Potion Shops, NPCs & Warp Halls
+// =========================================================================
+
+/// Returns true iff all Overworld Potion Shops are permanently unlocked via the Letter.
+pub fn are_potion_shops_unlocked(g: GameState) -> bool {
+    (g.working_slot[0u64].overworld_global_flags & OW_FLAG_LETTER_SHOWN) != 0u16
+        || g.working_slot[0u64].has_overworld_misc(MISC_BIT_POTION_SHOPS_UNLOCKED)
+}
+
+/// Shop slot visibility rule (non-owned gear hides once owned; repeatable consumables stay visible).
+pub fn shop_slot_visible(g: GameState, item: ItemId) -> bool {
+    match item {
+        .BlueCandle => g.session.candle_tier == 0u8
+        .WoodenArrow => g.session.arrows == 0u8
+        .MagicalShield => g.session.shield < SHIELD_MAGICAL
+        .BlueRing => g.session.ring < RING_BLUE
+        .Food => (g.session.b_items_bitmask & BITEM_BIT_FOOD) == 0u8
+        .BombPack4 | .Key | .Heart => true
+        .BluePotion => are_potion_shops_unlocked(g) && g.session.potions == 0u8
+        .RedPotion => are_potion_shops_unlocked(g) && g.session.potions < 2u8
+        _ => false
+    }
+}
+
+priv fn shop_can_buy_item(g: GameState, item: ItemId) -> bool {
+    match item {
+        .BlueCandle => g.session.candle_tier == 0u8
+        .WoodenArrow => g.session.arrows == 0u8
+        .MagicalShield => g.session.shield < SHIELD_MAGICAL
+        .BlueRing => g.session.ring < RING_BLUE
+        .Food => (g.session.b_items_bitmask & BITEM_BIT_FOOD) == 0u8
+        .BombPack4 => g.session.bombs < g.session.max_bombs
+        .Key => g.session.keys < MAX_KEYS
+        .Heart => g.player.hp_half < g.player.max_hp_half
+        .BluePotion => are_potion_shops_unlocked(g) && g.session.potions == 0u8
+        .RedPotion => are_potion_shops_unlocked(g) && g.session.potions < 2u8
+        _ => false
+    }
+}
+
+/// Zero-alloc static .rodata dialogue lines (FONT_5X7 charset strictly: A-Z 0-9 - . , ! ' & space).
+pub fn cave_dialogue_line1(d: CaveDialogueId) -> [u8] {
+    match d {
+        .None => b""
+        .WoodenSword => b"IT'S DANGEROUS TO GO ALONE!"
+        .MasterSword => b"MASTER USING IT AND YOU"
+        .ShopBuy => b"BUY SOMETHIN' WILL YA!"
+        .ShopPotionLocked => b""
+        .ShopPotionOpen => b"BUY MEDICINE BEFORE YOU GO."
+        .ShowLetter => b"SHOW THIS TO THE OLD WOMAN."
+        .TakeAnyOne => b"TAKE ANY ONE YOU WANT."
+        .MoneyGame => b"LET'S PLAY MONEY MAKING GAME."
+        .SecretEverybody => b"IT'S A SECRET TO EVERYBODY."
+        .DoorRepair => b"PAY ME FOR THE DOOR"
+        .PayMeTalk => b"PAY ME AND I'LL TALK."
+        .NotEnough => b"THAT'S NOT ENOUGH TO TALK."
+        .HintLostWoods => b"GO NORTH WEST SOUTH WEST"
+        .HintLostHills => b"GO UP UP THE MOUNTAIN"
+        .TakeAnyRoad => b"TAKE ANY ROAD YOU WANT."
+        .DungeonStub => b"DUNGEON ENTRANCE READY"
+        .DungeonL9Locked => b"COLLECT ALL 8 TRIFORCE"
+    }
+}
+
+pub fn cave_dialogue_line2(d: CaveDialogueId) -> [u8] {
+    match d {
+        .WoodenSword => b"TAKE THIS."
+        .MasterSword => b"CAN HAVE THIS."
+        .DoorRepair => b"REPAIR CHARGE."
+        .HintLostWoods => b"TO THE FOREST MAZE."
+        .HintLostHills => b"AHEAD FOUR TIMES."
+        .DungeonStub => b"EXIT SOUTH TO RETURN."
+        .DungeonL9Locked => b"SHARDS TO ENTER LEVEL 9."
+        _ => b""
+    }
+}
+
+/// Builds the 16x11 Cave interior tile collision map (One Placement, Two Layers).
+pub fn load_cave_layout(mut g: GameState, has_npc: bool) {
+    if g.room_tiles.len() < ROOM_TILE_COUNT {
+        return
+    }
+    let floor_id = TileKind.Floor.to_u8()
+    let wall_id = TileKind.Wall.to_u8()
+    let statue_id = TileKind.Statue.to_u8()
+
+    for ty in 0u64..11u64 {
+        for tx in 0u64..16u64 {
+            let idx = ty * 16u64 + tx
+            let is_wall = ty <= 1u64 || tx <= 1u64 || tx >= 14u64
+                || (ty >= 9u64 && (tx < 7u64 || tx > 8u64))
+            g.room_tiles[idx] = if is_wall { wall_id } else { floor_id }
+        }
+    }
+    // Flanking torches at (4, 4) and (11, 4)
+    g.room_tiles[4u64 * 16u64 + 4u64] = statue_id
+    g.room_tiles[4u64 * 16u64 + 11u64] = statue_id
+    // Central NPC blocker at (7..=8, 4)
+    if has_npc {
+        g.room_tiles[4u64 * 16u64 + 7u64] = statue_id
+        g.room_tiles[4u64 * 16u64 + 8u64] = statue_id
+    }
+}
+
+priv fn populate_shop_slots(mut g: GameState, i0: ItemId, p0: u8, i1: ItemId, p1: u8, i2: ItemId, p2: u8) {
+    g.cave.slot_items = [i0, i1, i2]
+    g.cave.slot_prices = [p0, p1, p2]
+    g.cave.slot_active = [
+        shop_slot_visible(g, i0),
+        shop_slot_visible(g, i1),
+        shop_slot_visible(g, i2),
+    ]
+}
+
+/// Enters an Overworld cave, populating NPC, dialogue, priced items, warp exits, or Door Repair.
+pub fn enter_cave(mut g: GameState, spec: CaveSpec) {
+    if spec.kind is .None {
+        return
+    }
+    let ret_sid = g.room.screen_id
+    let rx = spec.entrance_tx.to_i32() * 16i32
+    let ry_raw = PLAYFIELD_Y_I32 + (spec.entrance_ty.to_i32() + 1i32) * 16i32
+    let ry = if ry_raw > LINK_MAX_Y_PX { LINK_MAX_Y_PX } else { ry_raw }
+
+    clear_combat_entities(mut g)
+    g.player.clock_active = false
+    g.player.knockback_frames = 0u8
+    g.player.on_ladder = false
+    g.player.on_raft = false
+    g.player.candle_used_on_screen = false
+    g.player.use_item_timer = 0u8
+    g.overworld.push_tile = 255u8
+    g.overworld.push_timer = 0u8
+    g.overworld.lost_woods_step = 0u8
+    g.overworld.lost_hills_step = 0u8
+    let entry_sfx: SfxId = .Stairs
+
+    g.cave = CaveState {
+        active: true
+        kind: spec.kind
+        npc: .None
+        dialogue: .None
+        return_screen_id: ret_sid
+        aux_param: spec.aux_param
+        round_resolved: false
+        entry_grace_frames: CAVE_ENTRY_GRACE_FRAMES
+        return_x_fp: rx << FP_SHIFT
+        return_y_fp: ry << FP_SHIFT
+        slot_items: [.None; 3]
+        slot_active: [false; 3]
+        slot_prices: [0u8; 3]
+        slot_dest: [0u8; 3]
+        gamble_deltas: [0i8; 3]
+        gamble_picked: 255u8
+        hint_tier_paid: 0u8
+        text_chars: 0u8
+        pad0: 0u8
+        pad1: 0u8
+    }
+
+    match spec.kind {
+        .SwordWooden => {
+            let taken = (g.working_slot[0u64].overworld_global_flags & OW_FLAG_WOODEN_SWORD_TAKEN) != 0u16
+                || g.working_slot[0u64].has_overworld_misc(ret_sid)
+            if !taken {
+                g.cave.npc = .OldMan
+                g.cave.dialogue = .WoodenSword
+                g.cave.slot_items[1u64] = .WoodenSword
+                g.cave.slot_active[1u64] = true
+            }
+        }
+        .SwordWhite => {
+            let taken = (g.working_slot[0u64].overworld_global_flags & OW_FLAG_WHITE_SWORD_TAKEN) != 0u16
+                || g.working_slot[0u64].has_overworld_misc(ret_sid)
+            if !taken {
+                g.cave.npc = .OldMan
+                g.cave.dialogue = .MasterSword
+                // Edge Case #20: strictly checks max_hp_half >= 10 (5 HC), independent of current hp_half!
+                if g.player.max_hp_half >= WHITE_SWORD_MIN_HP_HALF {
+                    g.cave.slot_items[1u64] = .WhiteSword
+                    g.cave.slot_active[1u64] = true
+                }
+            }
+        }
+        .SwordMagical => {
+            let taken = (g.working_slot[0u64].overworld_global_flags & OW_FLAG_MAGICAL_SWORD_TAKEN) != 0u16
+                || g.working_slot[0u64].has_overworld_misc(ret_sid)
+            if !taken {
+                g.cave.npc = .OldMan
+                g.cave.dialogue = .MasterSword
+                // Edge Case #20: strictly checks max_hp_half >= 24 (12 HC), independent of current hp_half!
+                if g.player.max_hp_half >= MAGICAL_SWORD_MIN_HP_HALF {
+                    g.cave.slot_items[1u64] = .MagicalSword
+                    g.cave.slot_active[1u64] = true
+                }
+            }
+        }
+        .ShopCandle => {
+            g.cave.npc = .Merchant
+            g.cave.dialogue = .ShopBuy
+            populate_shop_slots(
+                mut g,
+                .BlueCandle, PRICE_BLUE_CANDLE,
+                .Key, PRICE_KEY_CANDLE_SHOP,
+                .MagicalShield, PRICE_SHIELD_CANDLE_SHOP,
+            )
+        }
+        .ShopArrow => {
+            g.cave.npc = .Merchant
+            g.cave.dialogue = .ShopBuy
+            populate_shop_slots(
+                mut g,
+                .WoodenArrow, PRICE_WOODEN_ARROW,
+                .BombPack4, PRICE_BOMB_PACK4,
+                .MagicalShield, PRICE_SHIELD_ARROW_SHOP,
+            )
+        }
+        .ShopDiscount => {
+            g.cave.npc = .Merchant
+            g.cave.dialogue = .ShopBuy
+            populate_shop_slots(
+                mut g,
+                .MagicalShield, PRICE_SHIELD_DISCOUNT,
+                .Heart, PRICE_HEART_DISCOUNT,
+                .Food, PRICE_FOOD_DISCOUNT,
+            )
+        }
+        .ShopRing => {
+            g.cave.npc = .Merchant
+            g.cave.dialogue = .ShopBuy
+            populate_shop_slots(
+                mut g,
+                .BlueRing, PRICE_BLUE_RING,
+                .Food, PRICE_FOOD_RING_SHOP,
+                .Key, PRICE_KEY_RING_SHOP,
+            )
+        }
+        .ShopPotion => {
+            g.cave.npc = .OldWoman
+            if !are_potion_shops_unlocked(g)
+                && (g.session.passives_bitmask & PASSIVE_BIT_LETTER) != 0u8
+            {
+                g.working_slot[0u64].overworld_global_flags |= OW_FLAG_LETTER_SHOWN
+                g.working_slot[0u64].set_overworld_misc(MISC_BIT_POTION_SHOPS_UNLOCKED)
+                entry_sfx = .SecretChime
+            }
+            if are_potion_shops_unlocked(g) {
+                g.cave.dialogue = .ShopPotionOpen
+                populate_shop_slots(
+                    mut g,
+                    .BluePotion, PRICE_BLUE_POTION,
+                    .None, 0u8,
+                    .RedPotion, PRICE_RED_POTION,
+                )
+            } else {
+                g.cave.dialogue = .ShopPotionLocked
+            }
+        }
+        .LetterCave => {
+            let taken = (g.working_slot[0u64].overworld_global_flags & OW_FLAG_LETTER_TAKEN) != 0u16
+                || g.working_slot[0u64].has_overworld_misc(ret_sid)
+            if !taken {
+                g.cave.npc = .OldMan
+                g.cave.dialogue = .ShowLetter
+                g.cave.slot_items[1u64] = .Letter
+                g.cave.slot_active[1u64] = true
+            }
+        }
+        .ChoiceHcPotion => {
+            let hc_mask = 1u8 << (spec.aux_param & 3u8)
+            if (g.working_slot[0u64].overworld_hc_taken & hc_mask) == 0u8 {
+                g.cave.npc = .OldMan
+                g.cave.dialogue = .TakeAnyOne
+                g.cave.slot_items[0u64] = .RedPotion
+                g.cave.slot_active[0u64] = true
+                g.cave.slot_items[2u64] = .HeartContainer
+                g.cave.slot_active[2u64] = true
+            }
+        }
+        .Gamble => {
+            g.cave.npc = .OldMan
+            g.cave.dialogue = .MoneyGame
+            g.cave.slot_items = [.Rupee1, .Rupee1, .Rupee1]
+            g.cave.slot_prices = [PRICE_GAMBLE_BET, PRICE_GAMBLE_BET, PRICE_GAMBLE_BET]
+            g.cave.slot_active = [true, true, true]
+        }
+        .SecretMoblin10 | .SecretMoblin30 | .SecretMoblin100 => {
+            if !g.working_slot[0u64].has_overworld_misc(ret_sid) {
+                let gift: i16 = match spec.kind {
+                    .SecretMoblin10 => 10i16
+                    .SecretMoblin30 => 30i16
+                    _ => 100i16
+                }
+                g.working_slot[0u64].set_overworld_misc(ret_sid)
+                queue_rupee_delta(mut g, gift)
+                g.cave.npc = .Moblin
+                g.cave.dialogue = .SecretEverybody
+                g.cave.round_resolved = true
+                entry_sfx = .PickupRupee
+            }
+        }
+        .DoorRepair => {
+            if !g.working_slot[0u64].has_overworld_misc(ret_sid) {
+                g.working_slot[0u64].set_overworld_misc(ret_sid)
+                queue_rupee_delta(mut g, -(PRICE_DOOR_REPAIR.to_i16()))
+                g.cave.npc = .OldMan
+                g.cave.dialogue = .DoorRepair
+                g.cave.round_resolved = true
+            }
+        }
+        .PaidHintWoods => {
+            g.cave.npc = .OldWoman
+            g.cave.dialogue = .PayMeTalk
+            g.cave.slot_items = [.Rupee1, .Rupee1, .Rupee1]
+            g.cave.slot_prices = [PRICE_HINT_LOW, PRICE_HINT_WOODS_MID, PRICE_HINT_HIGH]
+            g.cave.slot_active = [true, true, true]
+        }
+        .PaidHintHills => {
+            g.cave.npc = .OldWoman
+            g.cave.dialogue = .PayMeTalk
+            g.cave.slot_items = [.Rupee1, .Rupee1, .Rupee1]
+            g.cave.slot_prices = [PRICE_HINT_LOW, PRICE_HINT_HILLS_MID, PRICE_HINT_HIGH]
+            g.cave.slot_active = [true, true, true]
+        }
+        .WarpHall => {
+            g.cave.npc = .OldMan
+            g.cave.dialogue = .TakeAnyRoad
+            let my_idx = spec.aux_param & 3u8
+            let slot_k: u64 = 0u64
+            for w in 0u8..4u8 {
+                if w != my_idx && slot_k < 3u64 {
+                    g.cave.slot_dest[slot_k] = warp_hall_screen(w)
+                    g.cave.slot_active[slot_k] = true
+                    slot_k += 1u64
+                }
+            }
+        }
+        .DungeonGateStub => {
+            g.cave.npc = .OldMan
+            if spec.aux_param == 9u8
+                && (g.session.triforce_mask & TRIFORCE_ALL_8_MASK) != TRIFORCE_ALL_8_MASK
+            {
+                g.cave.dialogue = .DungeonL9Locked
+                g.cave.round_resolved = false
+            } else {
+                g.cave.dialogue = .DungeonStub
+                g.cave.round_resolved = true
+            }
+        }
+        .None => {}
+    }
+
+    g.flow.mode = .Cave
+    g.room.cave_id = spec.kind.to_u8()
+    load_cave_layout(mut g, !(g.cave.npc is .None))
+    g.player.set_pos_px(CAVE_SPAWN_X_PX, CAVE_SPAWN_Y_PX)
+    g.player.dir = .Up
+    g.player.prev_move_dir = .Up
+    g.player.moving = false
+    audio_trigger_sfx(mut g, entry_sfx)
+}
+
+/// Teleports Link from a Warp Hall staircase directly to the chosen Warp Hall's safe landing tile.
+pub fn warp_hall_teleport(mut g: GameState, dest_screen: u8) {
+    let dest_sid = dest_screen & 127u8
+    let (lx, ly) = warp_hall_landing_px(0u8)
+    clear_combat_entities(mut g)
+    g.cave.active = false
+    g.flow.mode = .Overworld
+    g.room.dungeon_id = 0u8
+    g.room.screen_id = dest_sid
+    g.room.cave_id = 0u8
+    g.player.clock_active = false
+    g.player.knockback_frames = 0u8
+    g.player.candle_used_on_screen = false
+    g.player.on_ladder = false
+    g.player.on_raft = false
+    g.player.use_item_timer = 0u8
+    g.overworld.lost_woods_step = 0u8
+    g.overworld.lost_hills_step = 0u8
+    load_room_layout(mut g, 0u8, dest_sid)
+    g.player.set_pos_px(lx, ly)
+    g.player.dir = .Down
+    g.player.prev_move_dir = .Down
+    g.player.moving = false
+    audio_trigger_sfx(mut g, .Stairs)
+}
+
+/// Exits GameMode.Cave back to exact saved Overworld entrance coordinates.
+pub fn exit_cave(mut g: GameState) {
+    let ret_sid = g.cave.return_screen_id & 127u8
+    let ret_x = g.cave.return_x_fp
+    let ret_y = g.cave.return_y_fp
+    clear_combat_entities(mut g)
+    g.cave.active = false
+    g.flow.mode = .Overworld
+    g.room.dungeon_id = 0u8
+    g.room.screen_id = ret_sid
+    g.room.cave_id = 0u8
+    g.player.clock_active = false
+    g.player.knockback_frames = 0u8
+    g.player.candle_used_on_screen = false
+    g.player.on_ladder = false
+    g.player.on_raft = false
+    g.player.use_item_timer = 0u8
+    g.overworld.lost_woods_step = 0u8
+    g.overworld.lost_hills_step = 0u8
+    load_room_layout(mut g, 0u8, ret_sid)
+    g.player.x_fp = ret_x
+    g.player.y_fp = ret_y
+    g.player.dir = .Down
+    g.player.prev_move_dir = .Down
+    g.player.moving = false
+    audio_trigger_sfx(mut g, .Stairs)
+}
+
+/// Edge Case #24: Strictly locks cave south exit while entry grace OR animated rupee tick is active!
+pub fn try_exit_cave(mut g: GameState) -> bool {
+    if !(g.flow.mode is .Cave) {
+        return false
+    }
+    if g.cave.entry_grace_frames > 0u8 || is_rupee_tick_active(g) {
+        return false
+    }
+    exit_cave(mut g)
+    true
+}
+
+priv fn apply_shop_purchase(mut g: GameState, item: ItemId, price: u8) -> bool {
+    if g.cave.round_resolved || effective_rupees(g) < price || !shop_can_buy_item(g, item) {
+        return false
+    }
+    queue_rupee_delta(mut g, -(price.to_i16()))
+    let sfx: SfxId = .PickupItemSmall
+    match item {
+        .BlueCandle => {
+            g.session.candle_tier = 1u8
+            g.session.b_items_bitmask |= BITEM_BIT_CANDLE
+            auto_equip_b_if_empty(mut g, 4u8)
+        }
+        .WoodenArrow => {
+            // Edge Case #19: buying Arrow makes Slot 3 visible/selectable on Subscreen, but does NOT grant Bow!
+            g.session.arrows = 1u8
+            g.session.b_items_bitmask |= BITEM_BIT_BOW
+            auto_equip_b_if_empty(mut g, 3u8)
+        }
+        .MagicalShield => {
+            g.session.shield = SHIELD_MAGICAL
+        }
+        .BlueRing => {
+            g.session.ring = RING_BLUE
+        }
+        .Food => {
+            g.session.b_items_bitmask |= BITEM_BIT_FOOD
+            auto_equip_b_if_empty(mut g, 6u8)
+        }
+        .BombPack4 => {
+            let next_b = g.session.bombs + 4u8
+            g.session.bombs = if next_b > g.session.max_bombs { g.session.max_bombs } else { next_b }
+            g.session.b_items_bitmask |= BITEM_BIT_BOMB
+            auto_equip_b_if_empty(mut g, 2u8)
+        }
+        .Key => {
+            if g.session.keys < MAX_KEYS {
+                g.session.keys += 1u8
+            }
+            sfx = .PickupHeartKey
+        }
+        .Heart => {
+            let next_hp = g.player.hp_half + 2u8
+            g.player.hp_half = if next_hp > g.player.max_hp_half { g.player.max_hp_half } else { next_hp }
+            sfx = .PickupHeartKey
+        }
+        .BluePotion => {
+            g.session.potions = 1u8
+            g.session.b_items_bitmask |= BITEM_BIT_POTION
+            auto_equip_b_if_empty(mut g, 7u8)
+        }
+        .RedPotion => {
+            g.session.potions = 2u8
+            g.session.b_items_bitmask |= BITEM_BIT_POTION
+            auto_equip_b_if_empty(mut g, 7u8)
+        }
+        _ => {
+            return false
+        }
+    }
+    g.cave.round_resolved = true
+    g.cave.slot_active = [false, false, false]
+    audio_trigger_sfx(mut g, sfx)
+    true
+}
+
+priv fn resolve_gamble_slot(mut g: GameState, slot_i: u64) {
+    if g.cave.round_resolved || effective_rupees(g) < PRICE_GAMBLE_BET {
+        return
+    }
+    let r = rng_next_u32(mut g)
+    // Authentic 1986 NES 2-table outcomes: Table A (-10, -40, +20), Table B (-10, -10, +50)
+    let a: i8 = -10i8
+    let b: i8 = if (r & 1u32) == 0u32 { -40i8 } else { -10i8 }
+    let c: i8 = if (r & 1u32) == 0u32 { 20i8 } else { 50i8 }
+    let perm = ((r >> 1u32) % 6u32).to_u8()
+    let d0: i8 = a
+    let d1: i8 = b
+    let d2: i8 = c
+    match perm {
+        0u8 => { d0 = a; d1 = b; d2 = c }
+        1u8 => { d0 = a; d1 = c; d2 = b }
+        2u8 => { d0 = b; d1 = a; d2 = c }
+        3u8 => { d0 = b; d1 = c; d2 = a }
+        4u8 => { d0 = c; d1 = a; d2 = b }
+        _ => { d0 = c; d1 = b; d2 = a }
+    }
+    g.cave.gamble_deltas = [d0, d1, d2]
+    g.cave.gamble_picked = slot_i.to_u8()
+    g.cave.round_resolved = true
+    g.cave.slot_active = [false, false, false]
+    let delta = g.cave.gamble_deltas[slot_i]
+    queue_rupee_delta(mut g, delta.to_i16())
+    if delta > 0i8 {
+        audio_trigger_sfx(mut g, .PickupRupee)
+    } else {
+        audio_trigger_sfx(mut g, .LinkHurt)
+    }
+}
+
+priv fn handle_cave_slot_touch(mut g: GameState, slot_i: u64) {
+    if !g.cave.slot_active[slot_i] {
+        return
+    }
+    let ret_sid = g.cave.return_screen_id
+    let item = g.cave.slot_items[slot_i]
+    let price = g.cave.slot_prices[slot_i]
+
+    match g.cave.kind {
+        .SwordWooden | .SwordWhite | .SwordMagical => {
+            let (tier, flag): (u8, u16) = match g.cave.kind {
+                .SwordWooden => (SWORD_WOODEN, OW_FLAG_WOODEN_SWORD_TAKEN)
+                .SwordWhite => (SWORD_WHITE, OW_FLAG_WHITE_SWORD_TAKEN)
+                _ => (SWORD_MAGICAL, OW_FLAG_MAGICAL_SWORD_TAKEN)
+            }
+            if tier > g.session.sword {
+                g.session.sword = tier
+            }
+            g.working_slot[0u64].overworld_global_flags |= flag
+            g.working_slot[0u64].set_overworld_misc(ret_sid)
+            g.cave.slot_active = [false, false, false]
+            g.cave.npc = .None
+            g.cave.dialogue = .None
+            g.cave.round_resolved = true
+            load_cave_layout(mut g, false)
+            audio_trigger_sfx(mut g, .SecretChime)
+        }
+        .ShopCandle | .ShopArrow | .ShopDiscount | .ShopRing | .ShopPotion => {
+            let _ = apply_shop_purchase(mut g, item, price)
+        }
+        .LetterCave => {
+            g.session.passives_bitmask |= PASSIVE_BIT_LETTER
+            g.session.b_items_bitmask |= BITEM_BIT_POTION
+            g.working_slot[0u64].overworld_global_flags |= OW_FLAG_LETTER_TAKEN
+            g.working_slot[0u64].set_overworld_misc(ret_sid)
+            g.cave.slot_active = [false, false, false]
+            g.cave.npc = .None
+            g.cave.dialogue = .None
+            g.cave.round_resolved = true
+            load_cave_layout(mut g, false)
+            audio_trigger_sfx(mut g, .PickupItemSmall)
+        }
+        .ChoiceHcPotion => {
+            // Edge Case #10: Picking Red Potion permanently sets overworld_hc_taken bit, forfeiting that HC!
+            let hc_mask = 1u8 << (g.cave.aux_param & 3u8)
+            g.working_slot[0u64].overworld_hc_taken |= hc_mask
+            if item is .HeartContainer {
+                if g.player.max_hp_half + 2u8 <= MAX_HP_HALF {
+                    g.player.max_hp_half += 2u8
+                } else {
+                    g.player.max_hp_half = MAX_HP_HALF
+                }
+                if g.player.hp_half + 2u8 <= g.player.max_hp_half {
+                    g.player.hp_half += 2u8
+                } else {
+                    g.player.hp_half = g.player.max_hp_half
+                }
+                audio_trigger_sfx(mut g, .SecretChime)
+            } else {
+                g.session.potions = 2u8
+                g.session.b_items_bitmask |= BITEM_BIT_POTION
+                auto_equip_b_if_empty(mut g, 7u8)
+                audio_trigger_sfx(mut g, .PickupItemSmall)
+            }
+            g.cave.slot_active = [false, false, false]
+            g.cave.npc = .None
+            g.cave.dialogue = .None
+            g.cave.round_resolved = true
+            load_cave_layout(mut g, false)
+        }
+        .Gamble => {
+            resolve_gamble_slot(mut g, slot_i)
+        }
+        .SecretMoblin10 | .SecretMoblin30 | .SecretMoblin100 => {
+            if !g.working_slot[0u64].has_overworld_misc(ret_sid) {
+                let gift: i16 = match g.cave.kind {
+                    .SecretMoblin10 => 10i16
+                    .SecretMoblin30 => 30i16
+                    _ => 100i16
+                }
+                g.working_slot[0u64].set_overworld_misc(ret_sid)
+                queue_rupee_delta(mut g, gift)
+                audio_trigger_sfx(mut g, .PickupRupee)
+            }
+            g.cave.slot_active = [false, false, false]
+            g.cave.round_resolved = true
+        }
+        .PaidHintWoods | .PaidHintHills => {
+            if g.cave.round_resolved || effective_rupees(g) < price {
+                return
+            }
+            queue_rupee_delta(mut g, -(price.to_i16()))
+            g.cave.round_resolved = true
+            g.cave.slot_active = [false, false, false]
+            if slot_i == 0u64 {
+                g.cave.hint_tier_paid = 1u8
+                g.cave.dialogue = .NotEnough
+                g.cave.text_chars = 0u8
+                audio_trigger_sfx(mut g, .TextBlip)
+            } else {
+                g.cave.hint_tier_paid = 2u8
+                g.cave.dialogue = if g.cave.kind is .PaidHintWoods { .HintLostWoods } else { .HintLostHills }
+                g.cave.text_chars = 0u8
+                audio_trigger_sfx(mut g, .SecretChime)
+            }
+        }
+        .WarpHall => {
+            if !is_rupee_tick_active(g) {
+                let dest = g.cave.slot_dest[slot_i]
+                warp_hall_teleport(mut g, dest)
+            }
+        }
+        .None | .DoorRepair | .DungeonGateStub => {}
+    }
+}
+
+/// Returns true while Link is descending the 14-frame NES dungeon entrance curtain (L1-L8 or 8-shard L9).
+pub fn is_dungeon_curtain_active(g: GameState) -> bool {
+    (g.flow.mode is .Cave) && (g.cave.kind is .DungeonGateStub) && g.cave.round_resolved
+}
+
+/// Per-frame Cave update: dungeon entrance curtain, typewriter text, entry grace countdown, and 3-slot collision.
+pub fn step_cave(mut g: GameState) {
+    if !(g.flow.mode is .Cave) {
+        return
+    }
+    if is_dungeon_curtain_active(g) {
+        g.cave.text_chars += 1u8
+        if g.cave.text_chars >= DUNGEON_CURTAIN_FRAMES {
+            dungeon_enter_from_cave(mut g)
+        }
+        return
+    }
+    if g.cave.entry_grace_frames > 0u8 {
+        g.cave.entry_grace_frames -= 1u8
+    }
+    if g.cave.text_chars < 96u8 {
+        g.cave.text_chars += 1u8
+    }
+    let lx = g.player.x_px() + 8i32
+    let ly = g.player.y_px() + 10i32
+    for i in 0u64..3u64 {
+        if !g.cave.slot_active[i] {
+            continue
+        }
+        let sx = match i {
+            0u64 => CAVE_SLOT0_X_PX + 8i32
+            1u64 => CAVE_SLOT1_X_PX + 8i32
+            _ => CAVE_SLOT2_X_PX + 8i32
+        }
+        let sy = CAVE_SLOT_Y_PX + 8i32
+        if ow_abs_i32(lx - sx) <= 10i32 && ow_abs_i32(ly - sy) <= 10i32 {
+            handle_cave_slot_touch(mut g, i)
+            return
+        }
+    }
+}
+
+// =========================================================================
+// 9. Per-Frame Overworld Post-Clamp Controller (Support After The Clamp)
+// =========================================================================
+
+priv fn step_overworld_cave_entry(mut g: GameState) {
+    if g.overworld.active_cave_tile >= 176u8 || g.player.on_raft {
+        return
+    }
+    // Double-layer safety check: verify live tile is ACTUALLY CaveEntrance or Stairs
+    let tile_idx = g.overworld.active_cave_tile.to_u64()
+    let tid = g.room_tiles[tile_idx]
+    if tid != TileKind.CaveEntrance.to_u8() && tid != TileKind.Stairs.to_u8() {
+        return
+    }
+    let ctx = (g.overworld.active_cave_tile & 15u8).to_i32()
+    let cty = (g.overworld.active_cave_tile >> 4u8).to_i32()
+    let cx = ctx * 16i32 + 8i32
+    let cy = PLAYFIELD_Y_I32 + cty * 16i32 + 8i32
+    let lx = g.player.x_px() + 8i32
+    let ly = g.player.y_px() + 12i32
+    if ow_abs_i32(lx - cx) <= 6i32 && ow_abs_i32(ly - cy) <= 6i32 {
+        let spec = overworld_cave_spec(g.session.quest, g.room.screen_id)
+        if !(spec.kind is .None) {
+            enter_cave(mut g, spec)
+        }
+    }
+}
+
+/// Top-level per-frame Overworld world mechanics tick (runs AFTER step_player_gameplay clamp).
+pub fn step_overworld(mut g: GameState) {
+    if !(g.flow.mode is .Overworld) || g.room.dungeon_id != 0u8 {
+        return
+    }
+    if g.overworld.raft_cooldown > 0u8 {
+        g.overworld.raft_cooldown -= 1u8
+    }
+    if g.overworld.fairy_heal_timer > 0u8 {
+        g.overworld.fairy_heal_timer -= 1u8
+    }
+    if g.overworld.secret_flash_timer > 0u8 {
+        g.overworld.secret_flash_timer -= 1u8
+    }
+    if g.overworld.recorder_timer > 0u8 {
+        g.overworld.recorder_timer -= 1u8
+    }
+
+    step_combat_frame(mut g)
+    if !(g.flow.mode is .Overworld) {
+        return
+    }
+    step_overworld_fairy_fountain(mut g)
+    step_overworld_direct_pickups(mut g)
+    step_overworld_cave_entry(mut g)
+}

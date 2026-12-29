@@ -1,0 +1,20 @@
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+query-v2 test scope=workspace
+zelda.core.hot_loop_zero_heap_allocations_budget (depth 0, Direct) native
+  fail cases=1: blood trap: heap_budget_exceeded in std.Vec.with_capacity at std/vec.blood:172
+backtrace:
+  #0 __blood_rt_trap (0x5591dc9f6211)
+  #1 std.rt.buf_regrow_u8_val (0x5591dca410e8)
+  #2 std.Vec.with_capacity_9eb0a184c75d029329d968faf841475f8be88ea1a1 (0x5591dca284e4)
+  #3 zelda_core_zelda.core.GameState.step_frame (0x5591dc9fb6a0)
+  #4 zelda_core_zelda.core.run_hot_loop_zero_alloc (0x5591dca0b06b)
+  #5 zelda_core_zelda.core.hot_loop_zero_heap_allocations_budget (0x5591dca07a7b)
+  #6 entry.report (0x5591dca1041b)
+  #7 main (0x5591dca107a8)
+  #8 0x7f1a2a51c1c9
+  #9 0x7f1a2a51c28a
+  #10 _start (0x5591dc9f6064)
+
+  rerun: blood test zelda.core.hot_loop_zero_heap_allocations_budget --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+FAIL m1-zero-alloc-determinism-invariant check_failed

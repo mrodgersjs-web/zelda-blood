@@ -1,0 +1,616 @@
+namespace zelda.core
+
+// --- WASM ABI & Keep-Alive Constants ---
+pub const ABI_VERSION: u32 = 1u32
+pub const ROOT_MAGIC: u32 = 0x5A45_4C44u32 // "ZELD"
+pub const FPS: u32 = 60u32
+
+pub const STEP_FLAG_OK: u32 = 0x01u32
+pub const STEP_FLAG_SAVE_DIRTY: u32 = 0x02u32
+pub const STEP_FLAG_AUDIO_READY: u32 = 0x04u32
+
+// --- Framebuffer & NES PPU Geometry (256x240, 64px HUD + 176px Playfield) ---
+pub const SCREEN_W: u32 = 256u32
+pub const SCREEN_H: u32 = 240u32
+pub const RGBA_CHANNELS: u32 = 4u32
+pub const FRAMEBUFFER_BYTES: u32 = 245_760u32 // 256 * 240 * 4
+pub const FRAMEBUFFER_BYTES_U64: u64 = 245_760u64
+
+pub const HUD_OVERSCAN_H: u32 = 8u32
+pub const HUD_VISIBLE_H: u32 = 56u32
+pub const HUD_HEIGHT: u32 = 64u32 // y = 0..63 (scanline split after 63)
+pub const PLAYFIELD_Y: u32 = 64u32 // y = 64..239
+pub const PLAYFIELD_Y_I32: i32 = 64i32
+pub const PLAYFIELD_H: u32 = 176u32 // 240 - 64
+
+pub const TILE_PX: u32 = 8u32 // 8x8 CHR tile
+pub const METATILE_PX: u32 = 16u32 // 16x16 metatile
+pub const PLAYFIELD_COLS: u32 = 16u32 // 16 * 16 = 256
+pub const PLAYFIELD_ROWS: u32 = 11u32 // 11 * 16 = 176
+pub const ROOM_TILE_COUNT: u64 = 176u64 // 16 * 11
+
+pub const DUNGEON_BORDER_TILES: u32 = 2u32
+pub const DUNGEON_INNER_COLS: u32 = 12u32 // 16 - 4
+pub const DUNGEON_INNER_ROWS: u32 = 7u32 // 11 - 4
+pub const DUNGEON_INNER_X0: i32 = 32i32 // 2 * 16
+pub const DUNGEON_INNER_Y0: i32 = 96i32 // 64 + 2 * 16
+pub const DUNGEON_INNER_X1: i32 = 224i32 // 256 - 32
+pub const DUNGEON_INNER_Y1: i32 = 208i32 // 240 - 32
+
+// --- World & Dungeon Grid Constants ---
+pub const OVERWORLD_COLS: u32 = 16u32 // A..P (0..15)
+pub const OVERWORLD_ROWS: u32 = 8u32 // 1..8 (0..7)
+pub const OVERWORLD_SCREENS: u32 = 128u32 // 16 * 8
+pub const START_SCREEN_COL: u8 = 7u8 // H
+pub const START_SCREEN_ROW: u8 = 7u8 // 8
+pub const START_SCREEN_ID: u8 = 119u8 // 7 * 16 + 7 = H-8
+pub const START_LINK_X: i32 = 120i32 // 8px-aligned center on H-8
+pub const START_LINK_Y: i32 = 144i32 // 8px-aligned clear of H-8 cave door
+
+pub const DUNGEON_COUNT: u32 = 9u32 // Levels 1..9
+pub const DUNGEON_GRID_W: u32 = 8u32
+pub const DUNGEON_GRID_H: u32 = 8u32
+pub const DUNGEON_MAX_ROOMS: u32 = 64u32
+
+// --- Link Physics, 8.8 Fixed-Point & Hitboxes ---
+pub const FP_SHIFT: i32 = 8i32
+pub const FP_ONE: i32 = 256i32 // 0x0100 = 1.0 px
+pub const LINK_SPEED_FP: i32 = 0x0180i32 // 384 = 1.5 px/frame
+pub const HALF_TILE_PX: i32 = 8i32 // 8 px perpendicular grid snap
+pub const SNAP_GRID_FP: i32 = 2048i32 // 8 << 8
+pub const SNAP_HALF_FP: i32 = 1024i32 // 4 << 8
+
+pub const LINK_MIN_X_PX: i32 = 0i32
+pub const LINK_MAX_X_PX: i32 = 240i32 // 256 - 16
+pub const LINK_MIN_Y_PX: i32 = 64i32 // PLAYFIELD_Y
+pub const LINK_MAX_Y_PX: i32 = 224i32 // 240 - 16
+pub const LINK_MIN_X_FP: i32 = 0i32
+pub const LINK_MAX_X_FP: i32 = 61_440i32 // 240 << 8
+pub const LINK_MIN_Y_FP: i32 = 16_384i32 // 64 << 8
+pub const LINK_MAX_Y_FP: i32 = 57_344i32 // 224 << 8
+
+pub const LINK_SPRITE_W: i32 = 16i32
+pub const LINK_SPRITE_H: i32 = 16i32
+pub const LINK_TERRAIN_BOX_X_OFF: i32 = 0i32
+pub const LINK_TERRAIN_BOX_Y_OFF: i32 = 8i32 // lower half: y+8..y+15
+pub const LINK_TERRAIN_BOX_W: i32 = 16i32
+pub const LINK_TERRAIN_BOX_H: i32 = 8i32
+pub const LINK_HURTBOX_X_OFF: i32 = 2i32 // 12x12 centered combat hurtbox
+pub const LINK_HURTBOX_Y_OFF: i32 = 2i32
+pub const LINK_HURTBOX_W: i32 = 12i32
+pub const LINK_HURTBOX_H: i32 = 12i32
+
+// --- 4-Bit 8x8 Quadrant Solidity Masks ---
+pub const SOLID_NONE: u8 = 0x00u8
+pub const SOLID_TL: u8 = 0x01u8 // bit 0: top-left 8x8
+pub const SOLID_TR: u8 = 0x02u8 // bit 1: top-right 8x8
+pub const SOLID_BL: u8 = 0x04u8 // bit 2: bottom-left 8x8
+pub const SOLID_BR: u8 = 0x08u8 // bit 3: bottom-right 8x8
+pub const SOLID_TOP_HALF: u8 = 0x03u8
+pub const SOLID_BOT_HALF: u8 = 0x0Cu8
+pub const SOLID_FULL: u8 = 0x0Fu8
+
+// --- Scroll, Subscreen, Attract, Combat & Death Timings (60 Hz Frames) ---
+pub const SCROLL_H_SPEED_PX: u16 = 4u16 // 4 px/frame
+pub const SCROLL_H_FRAMES: u16 = 64u16 // 256 / 4 = 64f
+pub const SCROLL_V_STEP_PX: u16 = 8u16 // 8 px every 2 frames
+pub const SCROLL_V_STEP_INTERVAL: u16 = 2u16
+pub const SCROLL_V_FRAMES: u16 = 44u16 // (176 / 8) * 2 = 44f
+pub const SUBSCREEN_SLIDE_SPEED_PX: u16 = 4u16 // 4 px/frame
+pub const SUBSCREEN_SLIDE_MAX_PX: u16 = 176u16 // 44 * 4 = 176 px
+pub const SUBSCREEN_SLIDE_FRAMES: u16 = 44u16
+pub const DUNGEON_DOOR_AUTOWALK_PX: i32 = 32i32 // 2 metatiles auto-walk inside
+pub const DUNGEON_AUTOWALK_FP: i32 = 8192i32 // 32 << 8
+
+pub const TITLE_ATTRACT_IDLE_FRAMES: u32 = 540u32 // 9.0s idle -> AttractStory
+pub const ATTRACT_STORY_FRAMES: u32 = 360u32 // 6.0s prologue -> AttractTreasures
+pub const ATTRACT_TREASURES_FRAMES: u32 = 360u32 // 6.0s treasures -> Title
+pub const ENDING_AUTO_FRAMES: u32 = 300u32 // 5.0s ending -> Credits
+
+pub const SWORD_THRUST_FRAMES: u8 = 12u8 // 12f melee lock
+pub const SWORD_BEAM_SPEED_PX: u16 = 4u16
+pub const LINK_IFRAMES: u16 = 60u16 // 60f invulnerability
+pub const LINK_KNOCKBACK_SPEED_PX: i32 = 4i32 // 4 px/frame
+pub const LINK_KNOCKBACK_DEFAULT_FRAMES: u8 = 6u8 // 24 px default knockback
+pub const ENEMY_DEATH_PUFF_FRAMES: u8 = 21u8 // exact NES 21f puff evaluation
+pub const DROP_DESPAWN_FRAMES: u16 = 540u16 // ~9s floor drop lifetime
+pub const DROP_BLINK_FRAMES: u16 = 120u16
+
+pub const DEATH_SPIN_FRAMES: u16 = 60u16 // 0..59: 4-dir spin every 4f
+pub const DEATH_DIM_END: u16 = 80u16 // 60..79: 20f dim phase
+pub const DEATH_TOTAL_FRAMES: u16 = 100u16 // 80..99: 20f puff -> GameOverMenu
+
+pub const RUPEE_TICK_INTERVAL: u8 = 2u8 // +/-1 rupee every 2f
+pub const LOW_HEALTH_THRESHOLD_HALF: u8 = 2u8 // <= 1 full heart
+pub const LOW_HEALTH_BEEP_INTERVAL: u8 = 16u8
+pub const SCREEN_HISTORY_CAP: u64 = 6u64 // 6-screen enemy persistence buffer
+
+// --- Audio Constants (48 kHz Native iPhone CoreAudio, Exact 800 smp/f) ---
+pub const AUDIO_SAMPLE_RATE: u32 = 48_000u32
+pub const AUDIO_SAMPLE_RATE_F32: f32 = 48_000.0f32
+pub const AUDIO_SAMPLES_PER_FRAME: u32 = 800u32 // 48000 / 60
+pub const AUDIO_SAMPLES_PER_FRAME_U64: u64 = 800u64
+pub const AUDIO_RING_CAPACITY: u32 = 3_200u32 // 4 catch-up frames max
+pub const AUDIO_RING_CAPACITY_U64: u64 = 3_200u64
+pub const APU_NTSC_CLOCK_HZ: f32 = 1_789_773.0f32
+
+// --- Deterministic Save RAM Constants (2048 Bytes Total) ---
+pub const SAVE_MAGIC: [u8; 4] = b"ZBLD" // 0x5A, 0x42, 0x4C, 0x44
+pub const SAVE_VERSION: u16 = 1u16
+pub const SAVE_FLAGS_DEFAULT: u16 = 0u16
+pub const SAVE_RAM_BYTES: u32 = 2_048u32
+pub const SAVE_RAM_BYTES_U64: u64 = 2_048u64
+pub const SAVE_HEADER_LEN: u64 = 8u64 // 0..8
+pub const SAVE_SLOT_COUNT: u64 = 3u64
+pub const SAVE_SLOT_LEN: u64 = 678u64 // 3 * 678 = 2034 (8..2042)
+pub const SAVE_RESERVED_OFF: u64 = 2_042u64 // 2042..2044 (2 reserved bytes)
+pub const SAVE_RESERVED_LEN: u64 = 2u64
+pub const SAVE_CRC_OFF: u64 = 2_044u64 // 2044..2048 (CRC32 over 0..2044)
+pub const SAVE_NAME_LEN: u64 = 8u64
+pub const SAVE_DUNGEON_OFF: u64 = 64u64 // relative offset of dungeons[0] inside slot
+pub const SAVE_DUNGEON_LEN: u64 = 56u64 // 9 * 56 = 504 (64..568 inside slot)
+pub const SAVE_DUNGEON_COUNT: u64 = 9u64
+pub const CRC32_IEEE_POLY: u32 = 0xEDB8_8320u32
+
+// Canonical NES Registration Character Grid (4 rows x 11 cols = 44 cells; 0..42 chars, 43 = END)
+pub const NAME_GRID_ROWS: u8 = 4u8
+pub const NAME_GRID_COLS: u8 = 11u8
+pub const NAME_END_IDX: u8 = 43u8
+pub const NAME_CHARSET_LEN: u64 = 43u64
+pub const NAME_CHARSET: [u8; 43] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.,!'& "
+
+// --- Telemetry Constants ---
+pub const TELEMETRY_WORDS: u32 = 16u32
+pub const TELEMETRY_WORDS_U64: u64 = 16u64
+
+// --- Resource Caps, Hearts, Tiers, Damage & Drop Constants ---
+pub const MAX_RUPEES: u8 = 255u8
+pub const MAX_KEYS: u8 = 9u8
+pub const BOMBS_CAP_BASE: u8 = 8u8
+pub const BOMBS_CAP_UPGRADE1: u8 = 12u8
+pub const BOMBS_CAP_UPGRADE2: u8 = 16u8
+
+pub const START_HEARTS: u8 = 3u8
+pub const START_HP_HALF: u8 = 6u8 // 3 full hearts = 6 half-hearts
+pub const RESPAWN_HP_HALF: u8 = 6u8 // always 3 full hearts on respawn/load
+pub const MAX_HEARTS: u8 = 16u8
+pub const MAX_HP_HALF: u8 = 32u8 // 16 full hearts = 32 half-hearts
+pub const WHITE_SWORD_MIN_HP_HALF: u8 = 10u8 // >= 5 Heart Containers
+pub const MAGICAL_SWORD_MIN_HP_HALF: u8 = 24u8 // >= 12 Heart Containers
+
+pub const SWORD_NONE: u8 = 0u8
+pub const SWORD_WOODEN: u8 = 1u8
+pub const SWORD_WHITE: u8 = 2u8
+pub const SWORD_MAGICAL: u8 = 3u8
+
+pub const SHIELD_SMALL: u8 = 0u8
+pub const SHIELD_MAGICAL: u8 = 1u8
+
+pub const RING_NONE: u8 = 0u8 // 1x incoming damage
+pub const RING_BLUE: u8 = 1u8 // 1/2x incoming damage
+pub const RING_RED: u8 = 2u8 // 1/4x incoming damage
+
+pub const DMG_WOODEN_SWORD: u8 = 1u8
+pub const DMG_WHITE_SWORD: u8 = 2u8
+pub const DMG_MAGICAL_SWORD: u8 = 4u8
+pub const DMG_ARROW: u8 = 2u8
+pub const DMG_SILVER_ARROW: u8 = 4u8
+pub const DMG_BOMB: u8 = 4u8
+pub const DMG_CANDLE: u8 = 1u8
+pub const DMG_MAGICAL_ROD: u8 = 2u8
+pub const DMG_CANDLE_SELF_HALF: u8 = 1u8 // 0.5 heart self-burn
+
+pub const DROP_CYCLE_LEN: u8 = 10u8 // global kill counter 0..9
+pub const DROP_FORCED_5R_KILL: u8 = 10u8 // 10th no-hit kill -> 5R or 4-Bomb
+pub const DROP_FORCED_FAIRY_KILL: u8 = 16u8 // 16th no-hit kill -> Fairy (once/streak)
+pub const DROP_FORCED_REPEAT_STEP: u8 = 10u8 // 26, 36, ...
+
+pub const TRIFORCE_ALL_8_MASK: u16 = 0x00FFu16
+pub const TRIFORCE_POWER_BIT: u16 = 0x0100u16
+pub const TRIFORCE_ZELDA_RESCUED_BIT: u16 = 0x0200u16
+pub const TRIFORCE_VALID_MASK: u16 = 0x03FFu16
+
+// B-Item Ownership Bitmask (SaveSlot.b_items_bitmask)
+pub const BITEM_BIT_BOOMERANG: u8 = 0x01u8
+pub const BITEM_BIT_BOMB: u8 = 0x02u8
+pub const BITEM_BIT_BOW: u8 = 0x04u8
+pub const BITEM_BIT_CANDLE: u8 = 0x08u8
+pub const BITEM_BIT_RECORDER: u8 = 0x10u8
+pub const BITEM_BIT_FOOD: u8 = 0x20u8
+pub const BITEM_BIT_POTION: u8 = 0x40u8
+pub const BITEM_BIT_ROD: u8 = 0x80u8
+
+// Passive Bitmask (SaveSlot.passives_bitmask == Telemetry[12] bits 8..15)
+pub const PASSIVE_BIT_RAFT: u8 = 0x01u8 // telemetry b8
+pub const PASSIVE_BIT_LADDER: u8 = 0x02u8 // telemetry b9
+pub const PASSIVE_BIT_BRACELET: u8 = 0x04u8 // telemetry b10
+pub const PASSIVE_BIT_BOOK: u8 = 0x08u8 // telemetry b11
+pub const PASSIVE_BIT_MAGICAL_KEY: u8 = 0x10u8 // telemetry b12
+pub const PASSIVE_BIT_LETTER: u8 = 0x20u8 // telemetry b13
+pub const PASSIVE_BIT_BOW: u8 = 0x40u8 // telemetry b14
+pub const PASSIVE_BIT_SILVER_ARROW: u8 = 0x80u8 // telemetry b15
+
+// Overworld Global Persistent Flags (SaveSlot.overworld_global_flags)
+pub const OW_FLAG_LETTER_SHOWN: u16 = 0x0001u16
+pub const OW_FLAG_WOODEN_SWORD_TAKEN: u16 = 0x0002u16
+pub const OW_FLAG_WHITE_SWORD_TAKEN: u16 = 0x0004u16
+pub const OW_FLAG_MAGICAL_SWORD_TAKEN: u16 = 0x0008u16
+pub const OW_FLAG_BRACELET_TAKEN: u16 = 0x0010u16
+pub const OW_FLAG_LETTER_TAKEN: u16 = 0x0020u16
+pub const OW_FLAG_Q1_COMPLETED: u16 = 0x0040u16
+
+// --- Canonical NES $4016 Controller Bitmasks + Bit-8 Host Quick-Save ---
+pub const BTN_A: u32 = 0x01u32 // Bit 0: Sword / Confirm
+pub const BTN_B: u32 = 0x02u32 // Bit 1: Use Item / Space-skip
+pub const BTN_SELECT: u32 = 0x04u32 // Bit 2: Freeze Pause / Menu Move
+pub const BTN_START: u32 = 0x08u32 // Bit 3: Inventory Subscreen / Start
+pub const BTN_UP: u32 = 0x10u32 // Bit 4: Up
+pub const BTN_DOWN: u32 = 0x20u32 // Bit 5: Down
+pub const BTN_LEFT: u32 = 0x40u32 // Bit 6: Left
+pub const BTN_RIGHT: u32 = 0x80u32 // Bit 7: Right
+pub const BTN_NES_MASK: u32 = 0x00FFu32 // Canonical 8-bit NES $4016 mask
+pub const BTN_QUICKSAVE: u32 = 0x0100u32 // Bit 8: Non-conflicting Web UI #btn-quicksave
+pub const BTN_VALID_MASK: u32 = 0x01FFu32 // Bits 0..8
+pub const BTN_UD_MASK: u32 = 0x30u32 // BTN_UP | BTN_DOWN
+pub const BTN_LR_MASK: u32 = 0xC0u32 // BTN_LEFT | BTN_RIGHT
+pub const BTN_DPAD_MASK: u32 = 0xF0u32 // All 4 D-pad bits
+
+// --- Fixed-Capacity Heap Pool Sizes (Zero Per-Frame Allocs) ---
+pub const MAX_ENEMIES: u64 = 24u64
+pub const MAX_PROJECTILES: u64 = 32u64
+pub const MAX_DROPS: u64 = 16u64
+
+// --- M2 Overworld Landmark Screen IDs (screen_id = row * 16 + col, A=0..P=15, 1=0..8=7) ---
+pub const SCREEN_A1: u8 = 0u8    // Q2 L9
+pub const SCREEN_F1: u8 = 5u8    // Q1 L9 Spectacle Rock
+pub const SCREEN_G1: u8 = 6u8    // Q1 Door Repair / Q2 Choice #2 (Recorder)
+pub const SCREEN_J1: u8 = 9u8    // Q2 Magical Sword (>= 12 HC)
+pub const SCREEN_K1: u8 = 10u8   // White Sword (>= 5 HC)
+pub const SCREEN_L1: u8 = 11u8   // Q1 L5 / Q2 Fairy #3 (Lost Hills exit)
+pub const SCREEN_O1: u8 = 14u8   // Q1 Letter / Q2 Candle Shop
+pub const SCREEN_P1: u8 = 15u8   // Eastmost Peninsula (Q1 100R Moblin / Q2 Ring Shop)
+pub const SCREEN_B2: u8 = 17u8   // Q2 Letter (Bracelet rock)
+pub const SCREEN_J2: u8 = 25u8   // Q2 L8 (Stepladder river + Bomb cliff)
+pub const SCREEN_K2: u8 = 26u8   // Walk-through Waterfall (Paid Hint Hills)
+pub const SCREEN_L2: u8 = 27u8   // Lost Hills (N x 4 -> L-1) & Q2 L4 (Bracelet rock)
+pub const SCREEN_N2: u8 = 29u8   // Warp Hall #3
+pub const SCREEN_P2: u8 = 31u8   // Eastmost Peninsula invisible N wall
+pub const SCREEN_A3: u8 = 32u8   // Q2 Choice #0 (Push Grave)
+pub const SCREEN_B3: u8 = 33u8   // Q1 Magical Sword (>= 12 HC, Push Grave)
+pub const SCREEN_C3: u8 = 34u8   // Q1 L6 (via Lost Woods)
+pub const SCREEN_D3: u8 = 35u8   // Warp Hall #0
+pub const SCREEN_E3: u8 = 36u8   // Power Bracelet (NE Armos)
+pub const SCREEN_P3: u8 = 47u8   // East Coast Raft Island (Choice #3)
+pub const SCREEN_B4: u8 = 49u8   // Q2 L6 (Recorder)
+pub const SCREEN_E4: u8 = 52u8   // Armos Grove (Q1 Ring Shop / Q2 L2)
+pub const SCREEN_H4: u8 = 55u8   // L1 Island (bridge from I-4)
+pub const SCREEN_I4: u8 = 56u8   // L1 Bridge approach
+pub const SCREEN_J4: u8 = 57u8   // Fairy Fountain #2
+pub const SCREEN_K4: u8 = 58u8   // Q2 Choice #1 (Recorder)
+pub const SCREEN_M4: u8 = 60u8   // Q1 L2 (Open) / Q2 L3 (Recorder pond)
+pub const SCREEN_P4: u8 = 63u8   // East Coast Raft Dock (P-4 -> P-3)
+pub const SCREEN_C5: u8 = 66u8   // Q1 L7 (Recorder drains pond)
+pub const SCREEN_D5: u8 = 67u8   // Fairy Fountain #1
+pub const SCREEN_F5: u8 = 69u8   // Lake Hylia Raft Island (Q1 L4 / Q2 L5)
+pub const SCREEN_H5: u8 = 71u8   // Q1 Choice #2 (Burn Bush)
+pub const SCREEN_J5: u8 = 73u8   // Warp Hall #1
+pub const SCREEN_F6: u8 = 85u8   // Lake Hylia Raft Dock (F-6 -> F-5)
+pub const SCREEN_G6: u8 = 86u8   // Lake Hylia Double Dock (non-triggering)
+pub const SCREEN_P6: u8 = 95u8   // 5th Direct Overworld HC (Stepladder 1-tile chasm)
+pub const SCREEN_A7: u8 = 96u8   // Lost Woods exit (-> Graveyard)
+pub const SCREEN_B7: u8 = 97u8   // Lost Woods (N, W, S, W -> A-7)
+pub const SCREEN_H7: u8 = 103u8  // North of Start H-8
+pub const SCREEN_M7: u8 = 108u8  // Q2 L7 (Burn Bush)
+pub const SCREEN_N7: u8 = 109u8  // Q1 L8 (Burn Bush)
+pub const SCREEN_A8: u8 = 112u8  // Paid Hint Woods
+pub const SCREEN_E8: u8 = 116u8  // Q1 L3 / Q2 Candle Shop
+pub const SCREEN_H8: u8 = 119u8  // Start Screen (Wooden Sword cave at (4,1))
+pub const SCREEN_I8: u8 = 120u8  // East of Start H-8 (Open Potion Shop)
+pub const SCREEN_J8: u8 = 121u8  // Warp Hall #2
+pub const SCREEN_L8: u8 = 123u8  // Q1 Choice #0 (Bomb Wall)
+
+// --- M2 Overworld Exit Bitflags (OW_EXITS) ---
+pub const OW_EXIT_N: u8 = 0x01u8        // North pass open (tx=6..9, ty=0; or tx=7..8 DoorWalkThrough on P-2)
+pub const OW_EXIT_S: u8 = 0x02u8        // South pass open (tx=6..9, ty=10; or tx=7..8 on P-1)
+pub const OW_EXIT_W: u8 = 0x04u8        // West pass open (tx=0, ty=4..6; or bridge ty=5 on I-4)
+pub const OW_EXIT_E: u8 = 0x08u8        // East pass open (tx=15, ty=4..6; or bridge ty=5 on H-4)
+pub const OW_EXIT_RAFT_N: u8 = 0x10u8   // Single Raft Dock at (7,1) sailing North (F-6, P-4)
+pub const OW_EXIT_RAFT_S: u8 = 0x20u8   // Single Raft Dock at (7,9) sailing South (F-5, P-3)
+pub const OW_EXIT_BRIDGE_W: u8 = 0x40u8 // Lake Hylia West Bridge at (0..1, 5) (I-4 -> H-4)
+pub const OW_EXIT_BRIDGE_E: u8 = 0x80u8 // Lake Hylia East Bridge at (14..15, 5) (H-4 -> I-4)
+
+// --- M2 Overworld Special Screen Bitflags (OW_SPECIAL) ---
+pub const OW_SPEC_FAIRY_Q1: u8 = 0x01u8
+pub const OW_SPEC_FAIRY_Q2: u8 = 0x02u8
+pub const OW_SPEC_LOST_WOODS: u8 = 0x04u8
+pub const OW_SPEC_LOST_HILLS: u8 = 0x08u8
+pub const OW_SPEC_EASTMOST_PASS: u8 = 0x10u8
+pub const OW_SPEC_STEPLADDER_HC: u8 = 0x20u8
+pub const OW_SPEC_BRACELET_ARMOS: u8 = 0x40u8
+pub const OW_SPEC_Q2_LADDER_RIVER: u8 = 0x80u8
+
+// --- M2 Overworld Interior Template IDs (0..15) ---
+pub const TPL_OPEN_CLEARING: u8 = 0u8
+pub const TPL_START_H8: u8 = 1u8
+pub const TPL_FOREST_GROVES: u8 = 2u8
+pub const TPL_ROCKY_COLUMNS: u8 = 3u8
+pub const TPL_LAKE_SHORE_W: u8 = 4u8
+pub const TPL_LAKE_SHORE_E: u8 = 5u8
+pub const TPL_ISLAND_CENTER: u8 = 6u8
+pub const TPL_GRAVEYARD_ROWS: u8 = 7u8
+pub const TPL_ARMOS_GROVE: u8 = 8u8
+pub const TPL_SPECTACLE_ROCK: u8 = 9u8
+pub const TPL_WATERFALL_K2: u8 = 10u8
+pub const TPL_DESERT_DUNES: u8 = 11u8
+pub const TPL_EAST_COAST_BEACH: u8 = 12u8
+pub const TPL_STEPLADDER_PIER_P6: u8 = 13u8
+pub const TPL_DOUBLE_DOCK_LAKE: u8 = 14u8
+pub const TPL_FAIRY_POND: u8 = 15u8
+
+// --- M2 Direct Pickup Tiles, Safe Landings & Persistence Bitmasks ---
+pub const OW_P6_HC_TILE: u8 = 92u8            // (tx=12, ty=5) -> 5*16 + 12
+pub const OW_E3_BRACELET_TILE: u8 = 59u8      // (tx=11, ty=3) -> 3*16 + 11
+pub const OW_WARP_LANDING_X_PX: i32 = 192i32  // tx=12 * 16
+pub const OW_WARP_LANDING_Y_PX: i32 = 128i32  // 64 + ty=4 * 16
+pub const OW_RAFT_N_DOCK_TILE: u8 = 23u8      // (tx=7, ty=1)
+pub const OW_RAFT_N_SAFE_TILE: u8 = 39u8      // (tx=7, ty=2) -> Edge Case #17 landing (112, 96)
+pub const OW_RAFT_S_DOCK_TILE: u8 = 151u8     // (tx=7, ty=9)
+pub const OW_RAFT_S_SAFE_TILE: u8 = 135u8     // (tx=7, ty=8) -> Edge Case #17 landing (112, 192)
+
+pub const OW_HC_BIT_CHOICE0: u8 = 0x01u8      // Q1 L-8 / Q2 A-3
+pub const OW_HC_BIT_CHOICE1: u8 = 0x02u8      // Q1 M-3 / Q2 K-4
+pub const OW_HC_BIT_CHOICE2: u8 = 0x04u8      // Q1 H-5 / Q2 G-1
+pub const OW_HC_BIT_CHOICE3: u8 = 0x08u8      // Q1/Q2 P-3
+pub const OW_HC_BIT_P6_DIRECT: u8 = 0x10u8    // Q1/Q2 P-6 Stepladder direct HC
+pub const MISC_BIT_POTION_SHOPS_UNLOCKED: u8 = 0u8
+
+// --- M2 Secret, Push, Projectile, Raft & Cave Constants ---
+pub const PUSH_SECRET_FRAMES: u8 = 12u8
+pub const WAKE_EVENT_NONE: u8 = 0u8
+pub const WAKE_EVENT_ARMOS: u8 = 1u8
+pub const WAKE_EVENT_GHINI: u8 = 2u8
+
+pub const CANDLE_FLAME_FRAMES: u16 = 48u16
+pub const BOMB_FUSE_FRAMES: u16 = 45u16
+pub const BOMB_BLAST_FRAMES: u16 = 16u16
+pub const WHIRLWIND_FRAMES: u16 = 64u16
+pub const WHIRLWIND_SPEED_FP: i16 = 1024i16 // 4.0 px/f
+pub const RAFT_SPEED_FP: i32 = 256i32 // 1.0 px/f
+pub const RAFT_COOLDOWN_FRAMES: u8 = 12u8
+
+pub const CAVE_SPAWN_X_PX: i32 = 120i32
+pub const CAVE_SPAWN_Y_PX: i32 = 208i32
+pub const CAVE_SLOT0_X_PX: i32 = 80i32
+pub const CAVE_SLOT1_X_PX: i32 = 120i32
+pub const CAVE_SLOT2_X_PX: i32 = 160i32
+pub const CAVE_SLOT_Y_PX: i32 = 160i32
+pub const CAVE_ENTRY_GRACE_FRAMES: u8 = 8u8
+
+// --- M2 Exact 1986 NES Shop, Gamble, Repair & Paid Hint Prices ---
+pub const PRICE_BLUE_CANDLE: u8 = 60u8
+pub const PRICE_KEY_CANDLE_SHOP: u8 = 100u8
+pub const PRICE_SHIELD_CANDLE_SHOP: u8 = 160u8
+pub const PRICE_WOODEN_ARROW: u8 = 80u8
+pub const PRICE_BOMB_PACK4: u8 = 20u8
+pub const PRICE_SHIELD_ARROW_SHOP: u8 = 130u8
+pub const PRICE_SHIELD_DISCOUNT: u8 = 90u8
+pub const PRICE_HEART_DISCOUNT: u8 = 10u8
+pub const PRICE_FOOD_DISCOUNT: u8 = 100u8
+pub const PRICE_BLUE_RING: u8 = 250u8
+pub const PRICE_FOOD_RING_SHOP: u8 = 60u8
+pub const PRICE_KEY_RING_SHOP: u8 = 80u8
+pub const PRICE_BLUE_POTION: u8 = 40u8
+pub const PRICE_RED_POTION: u8 = 68u8
+pub const PRICE_GAMBLE_BET: u8 = 10u8
+pub const PRICE_DOOR_REPAIR: u8 = 20u8
+pub const PRICE_HINT_LOW: u8 = 10u8
+pub const PRICE_HINT_WOODS_MID: u8 = 30u8
+pub const PRICE_HINT_HILLS_MID: u8 = 20u8
+pub const PRICE_HINT_HIGH: u8 = 50u8
+
+// --- M3 Dungeon Curtain, Door, Puzzle, Basement, NPC & Persistent Flag Constants ---
+pub const DUNGEON_CURTAIN_FRAMES: u8 = 14u8
+pub const DUNGEON_CURTAIN_STEPIN_FP: i32 = 3072i32 // 12 << 8 = 8f step-in (204 -> 192)
+pub const DUNGEON_CURTAIN_SPAWN_Y_PX: i32 = 204i32
+pub const DUNGEON_ENTRY_SPAWN_X_PX: i32 = 120i32
+pub const DUNGEON_ENTRY_SPAWN_Y_PX: i32 = 192i32
+pub const DUNGEON_PUSH_BLOCK_FRAMES: u8 = 12u8
+pub const DUNGEON_STAIRS_GRACE_FRAMES: u8 = 16u8
+pub const DUNGEON_ENTRY_GRACE_FRAMES: u8 = 8u8
+
+// DungeonSlotSave.item_flags (u16 per dungeon; 0 bytes changed in locked 56 B DungeonSlotSave!)
+pub const DFLAG_PRIMARY_ITEM_TAKEN: u16 = 0x0001u16
+pub const DFLAG_SECONDARY_ITEM_TAKEN: u16 = 0x0002u16
+pub const DFLAG_BOMB_UPGRADE_TAKEN: u16 = 0x0004u16
+pub const DFLAG_GORIYA_FED: u16 = 0x0008u16
+pub const DFLAG_MUGGER0_PAID: u16 = 0x0010u16
+pub const DFLAG_MUGGER1_PAID: u16 = 0x0020u16
+pub const DFLAG_BOSS_HC_TAKEN: u16 = 0x0040u16
+// 0x0080u16 reserved (L9 8-Triforce gate is derived live from triforce_mask & TRIFORCE_ALL_8_MASK)
+pub const DFLAG_RUPEE_BOSS_DONE: u16 = 0x0100u16
+
+// Dungeon Room Packed Byte 3 Flags
+pub const DROOM_FLAG_STAIR_BY_PUSH: u8 = 0x20u8
+pub const DROOM_FLAG_OW_EXIT: u8 = 0x40u8
+pub const DROOM_FLAG_PICKUP_CLEAR: u8 = 0x80u8
+
+// Shutter Condition Codes
+pub const SHUTTER_COND_NONE: u8 = 0u8
+pub const SHUTTER_COND_CLEAR_ENEMIES: u8 = 1u8
+pub const SHUTTER_COND_PUSH_BLOCK: u8 = 2u8
+pub const SHUTTER_COND_GORIYA: u8 = 3u8
+pub const SHUTTER_COND_MUGGER: u8 = 4u8
+pub const SHUTTER_COND_L9_GATE: u8 = 5u8
+pub const SHUTTER_COND_RUPEE_BOSS: u8 = 6u8
+pub const SHUTTER_COND_BOSS: u8 = 7u8
+
+// Side-View Basement & 2-Ladder Tunnel Constants (GameMode.Basement = 9)
+pub const BASEMENT_KIND_NONE: u8 = 0u8
+pub const BASEMENT_KIND_ITEM: u8 = 1u8
+pub const BASEMENT_KIND_TUNNEL_BIDIR: u8 = 2u8
+pub const BASEMENT_KIND_TUNNEL_ONEWAY: u8 = 3u8
+pub const BASEMENT_LADDER_L_X: i32 = 48i32
+pub const BASEMENT_LADDER_R_X: i32 = 192i32
+pub const BASEMENT_TOP_Y: i32 = 64i32
+pub const BASEMENT_EXIT_Y: i32 = 68i32
+pub const BASEMENT_ENTRY_Y: i32 = 80i32
+pub const BASEMENT_FLOOR_Y: i32 = 176i32
+pub const BASEMENT_ITEM_X: i32 = 120i32
+pub const BASEMENT_ITEM_Y: i32 = 176i32
+pub const BASEMENT_GRACE_FRAMES: u8 = 12u8
+pub const ITEM_FANFARE_FRAMES: u8 = 45u8
+pub const TRIFORCE_FANFARE_FRAMES: u8 = 60u8
+
+// Dungeon NPC Prices, Torch Retaliation & Rupee Boss Constants
+pub const PRICE_BOMB_UPGRADE: u8 = 100u8
+pub const PRICE_MUGGER_MONEY: u8 = 50u8
+pub const MUGGER_MIN_HP_BEFORE_PAY: u8 = 8u8 // >= 4 full hearts -> -1 HC keeps >= 6 half-hearts
+pub const DG_TORCH_FIRE_INTERVAL: u8 = 45u8
+pub const DG_TORCH_FIRE_INIT_DELAY: u8 = 15u8
+pub const DG_TORCH_FIRE_SPEED_FP: i32 = 512i32 // 2.0 px/f
+pub const DG_TORCH_L_X: i32 = 64i32
+pub const DG_TORCH_R_X: i32 = 176i32
+pub const DG_TORCH_Y: i32 = 128i32
+pub const DG_NPC_SLOT_L_X: i32 = 80i32
+pub const DG_NPC_SLOT_C_X: i32 = 120i32
+pub const DG_NPC_SLOT_R_X: i32 = 160i32
+pub const DG_NPC_SLOT_Y: i32 = 160i32
+pub const DG_RUPEE_BOSS_FULL_MASK: u16 = 0x03FFu16
+
+// Dungeon 12x7 Room Template IDs (0..21)
+pub const DTPL_OPEN_CHAMBER: u8 = 0u8
+pub const DTPL_FOUR_PILLARS: u8 = 1u8
+pub const DTPL_SIX_PILLARS: u8 = 2u8
+pub const DTPL_CENTER_CROSS: u8 = 3u8
+pub const DTPL_STATUE_CORNERS: u8 = 4u8
+pub const DTPL_BLADE_TRAP_HALL: u8 = 5u8
+pub const DTPL_PUSH_LEFT_BLOCK: u8 = 6u8
+pub const DTPL_PUSH_CENTER_STAIRS: u8 = 7u8
+pub const DTPL_PUSH_UNDER_BLOCK: u8 = 8u8
+pub const DTPL_OPEN_STAIRS_CORNER: u8 = 9u8
+pub const DTPL_MOAT_CENTER_ISLET: u8 = 10u8
+pub const DTPL_MOAT_VERTICAL_SPLIT: u8 = 11u8
+pub const DTPL_MOAT_HORIZONTAL_SPLIT: u8 = 12u8
+pub const DTPL_MOAT_BRIDGE_NO_LADDER: u8 = 13u8
+pub const DTPL_RUPEE_BOSS_DIAMOND: u8 = 14u8
+pub const DTPL_NPC_TORCH_ROOM: u8 = 15u8
+pub const DTPL_BOSS_ARENA: u8 = 16u8
+pub const DTPL_TRIFORCE_CHAMBER: u8 = 17u8
+pub const DTPL_GANON_CHAMBER: u8 = 18u8
+pub const DTPL_ZELDA_CHAMBER: u8 = 19u8
+pub const DTPL_SPIRAL_CORRIDOR: u8 = 20u8
+pub const DTPL_PUSH_MOAT_STAIRS: u8 = 21u8
+pub const DTPL_COUNT: u8 = 22u8
+
+// --- M4 Combat, Weapons, Drops, Bestiary & Boss Constants ---
+pub const ATTACK_KIND_NONE: u8 = 0u8
+pub const ATTACK_KIND_SWORD: u8 = 1u8
+pub const ATTACK_KIND_ROD: u8 = 2u8
+
+pub const ENEMY_STATE_SPAWNING: u8 = 0u8
+pub const ENEMY_STATE_ACTIVE: u8 = 1u8
+pub const ENEMY_STATE_SPECIAL: u8 = 2u8
+pub const ENEMY_STATE_STUNNED: u8 = 3u8
+pub const ENEMY_STATE_DYING: u8 = 4u8
+
+pub const EFLAG_INVULNERABLE: u16 = 0x0001u16
+pub const EFLAG_NO_KNOCKBACK: u16 = 0x0002u16
+pub const EFLAG_FLYING: u16 = 0x0004u16
+pub const EFLAG_KILLED_BY_BOMB: u16 = 0x0008u16
+pub const EFLAG_DODONGO_SMOKED: u16 = 0x0010u16
+pub const EFLAG_DODONGO_SMOKE_KILL: u16 = 0x0020u16
+pub const EFLAG_PENDING_5R: u16 = 0x0040u16
+pub const EFLAG_PENDING_BOMB4: u16 = 0x0080u16
+pub const EFLAG_PENDING_FAIRY: u16 = 0x0100u16
+pub const EFLAG_CARRIES_KEY: u16 = 0x0200u16
+pub const EFLAG_IS_BOSS_ROOM: u16 = 0x0400u16
+pub const EFLAG_GLEEOK_SEVERED: u16 = 0x0800u16
+pub const EFLAG_GANON_STUNNED: u16 = 0x1000u16
+pub const EFLAG_BOSS_PART: u16 = 0x2000u16
+pub const EFLAG_BAIT_LURED: u16 = 0x4000u16
+pub const EFLAG_NO_KILL_COUNT: u16 = 0x8000u16
+
+pub const ENEMY_SPAWN_PUFF_FRAMES: u16 = 24u16
+pub const ARMOS_WAKE_FRAMES: u16 = 60u16
+pub const ENEMY_HIT_IFRAMES: u8 = 12u8
+pub const ENEMY_KB_FRAMES: u8 = 6u8
+pub const ENEMY_KB_SPEED_PX: i32 = 4i32
+pub const ENEMY_STUN_FRAMES: u8 = 220u8
+pub const ENEMY_INIT_FIRE_COOLDOWN: u16 = 52u16
+pub const BUBBLE_CURSE_FRAMES: u16 = 120u16
+pub const LIKE_LIKE_EAT_FRAMES: u8 = 150u8
+pub const LIKE_LIKE_RELEASE_FRAMES: u8 = 165u8
+pub const DODONGO_SMOKE_STUN_FRAMES: u8 = 120u8
+pub const GANON_STUN_FRAMES: u16 = 180u16
+pub const GANON_MAX_HP: u8 = 15u8
+pub const GANON_RECOVER_HP: u8 = 4u8
+
+pub const SWORD_BEAM_SPEED_FP: i16 = 1024i16
+pub const BEAM_SPARK_SPEED_FP: i16 = 512i16
+pub const BEAM_SPARK_FRAMES: u16 = 12u16
+pub const ARROW_SPEED_FP: i16 = 1024i16
+pub const ROD_WAVE_SPEED_FP: i16 = 768i16
+pub const BOOMERANG_WOOD_SPEED_FP: i16 = 768i16
+pub const BOOMERANG_MAG_SPEED_FP: i16 = 1024i16
+pub const BOOMERANG_WOOD_OUT_FRAMES: u16 = 27u16
+pub const BOOMERANG_MAG_OUT_FRAMES: u16 = 56u16
+pub const FOOD_BAIT_FRAMES: u16 = 240u16
+pub const CANDLE_SELF_BURN_GRACE: u16 = 12u16
+pub const CANDLE_BOOK_FLAME_FRAMES: u16 = 32u16
+
+pub const PROJ_STATE_OUTBOUND: u8 = 0u8
+pub const PROJ_STATE_RETURNING: u8 = 1u8
+pub const PROJ_PAD_NONE: u16 = 0u16
+pub const PROJ_PAD_MAG_BOOMERANG: u16 = 0x0001u16
+pub const PROJ_PAD_BOOK_ROD: u16 = 0x0002u16
+pub const PROJ_PAD_DEFLECTED: u16 = 0x0004u16
+pub const PROJ_PAD_JUST_SPAWNED: u16 = 0x0008u16
+pub const PROJ_PAD_SPAWN_OVERLAP: u16 = 0x0010u16
+pub const PROJ_PAD_DROP_ATTACHED: u16 = 0x8000u16
+
+pub const DROP_FLAG_NONE: u8 = 0u8
+pub const DROP_FLAG_LATCHED: u8 = 0x01u8
+
+pub const DROP_CHANCE_A: u32 = 80u32
+pub const DROP_CHANCE_B: u32 = 104u32
+pub const DROP_CHANCE_C: u32 = 152u32
+pub const DROP_CHANCE_D: u32 = 104u32
+pub const DROP_CHANCE_X: u32 = 0u32
+
+// --- M5 Clean-Room 54-Color 2C02 PPU & NTSC 2A03 4-Channel APU Constants ---
+pub const PAL_2C02_COUNT: u64 = 54u64
+pub const NES_2C02_MAX_FRAME_COLORS: u64 = 25u64
+
+pub const APU_NTSC_NUM: u32 = 596_591u32 // 1,789,773 / 3
+pub const APU_NTSC_DEN: u32 = 16_000u32 // 48,000 / 3 -> exact 37.2869375 CPU cyc/sample
+pub const APU_QUARTER_SAMPLES: u32 = 200u32 // 4 quarter-frames * 200 = 800 smp/frame
+
+pub const APU_ENV_CONST_VOL: u8 = 0x01u8
+pub const APU_ENV_LOOP: u8 = 0x02u8
+pub const APU_ENV_START: u8 = 0x04u8
+pub const APU_ENV_ENABLED: u8 = 0x08u8
+
+pub const APU_SWEEP_ENABLE: u8 = 0x01u8
+pub const APU_SWEEP_NEGATE: u8 = 0x02u8
+pub const APU_SWEEP_RELOAD: u8 = 0x04u8
+pub const APU_SWEEP_PULSE1: u8 = 0x08u8
+
+pub const APU_TRI_CONTROL: u8 = 0x01u8
+pub const APU_TRI_RELOAD: u8 = 0x02u8
+pub const APU_TRI_ENABLED: u8 = 0x04u8
+
+pub const APU_SFX_CH_P1: u8 = 0x01u8
+pub const APU_SFX_CH_P2: u8 = 0x02u8
+pub const APU_SFX_CH_TRI: u8 = 0x04u8
+pub const APU_SFX_CH_NOISE: u8 = 0x08u8
+
+pub const APU_HP_ALPHA: f32 = 0.98835620f32 // 1st-order 90 Hz HP @ 48 kHz
+pub const APU_LP_B0: f32 = 0.56582625f32 // 1st-order 14 kHz Bilinear LP b0 @ 48 kHz
+pub const APU_LP_A1: f32 = 0.13165250f32 // 1st-order 14 kHz Bilinear LP a1 @ 48 kHz
+pub const APU_MASTER_GAIN: f32 = 1.15f32
+pub const APU_OUTPUT_CLAMP: f32 = 0.95f32
+
+pub const APU_RECORDER_MELODY_FRAMES: u16 = 54u16 // 6 notes x 9 frames
+pub const APU_GANON_FANFARE_FRAMES: u16 = 72u16
+pub const APU_RESCUE_FANFARE_FRAMES: u32 = 120u32
+

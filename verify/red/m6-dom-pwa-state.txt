@@ -1,0 +1,5 @@
+FAIL m6-dom-pwa-state check_failed
+<string>:1: DeprecationWarning: Image.Image.getdata is deprecated and will be removed in Pillow 14 (2027-10-15). Use get_flattened_data instead.
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+AssertionError: bad_404 [404, 404, 404, 200]

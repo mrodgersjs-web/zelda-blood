@@ -1,0 +1,384 @@
+ts	id	event	commit	hash	note	result
+2026-12-28T06:12:31Z	m1-core-state	add	no-commit	213b153ae32cf72e	All 17 GameModes, 4 Directions, 25 TileKinds, 16 telemetry words, and Copy struct <=64B layout invariants stay valid and faithfully packed across every engine state	unchecked
+2026-12-28T06:12:31Z	m1-flow-transitions	add	no-commit	c38906c97dd3dcc3	All 17 GameMode transitions including Title/Attract loop, NameRegister ZELDA Q2, Elimination, Subscreen 44f slide, SelectFreeze, 100f Dying, GameOver CONTINUE/SAVE/RETRY/QuickSave, and Ending/Credits Q2 conversion follow exact 1986 NES rules	unchecked
+2026-12-28T06:12:32Z	m1-input-sram-precondition	add	no-commit	1e6558fe252e1e14	Opposing D-pad SOCD chords are cleared neutral before movement, invalid handles and short buffers return zero without trapping, and malformed or corrupted 2048-byte SRAM inputs are atomically rejected without mutating saved slots	unchecked
+2026-12-28T06:12:32Z	m1-player-movement-postcondition	add	no-commit	49e9ccc2255c2301	Link moves strictly cardinally at 1.5 px/frame with exact 8 px half-tile perpendicular snap, 16x8 lower-half partial quadrant terrain collision, 60f i-frames with Blue/Red Ring fractional scaling, and 4 px/frame wall-clamped knockback	unchecked
+2026-12-28T06:12:32Z	m1-zero-alloc-determinism-invariant	add	no-commit	5c3cbf2b62757b4c	The 60 Hz step, 2C02 RGBA render, 48 kHz 800-sample audio synth, 16-word telemetry, and 2048-byte SRAM codec execute with strictly zero heap allocations, bounded [-1.0, 1.0] PCM, authentic 2C02 RGB colors, and bit-exact determinism	unchecked
+2026-12-28T06:12:32Z	m1-scroll-death-liveness	add	no-commit	ce74b30686c3262a	Every horizontal 64f scroll, vertical 44f scroll with 32 px dungeon auto-walk, 44f subscreen slide, 100f dying sequence, 540/360/360f attract loop, and 300f ending cutscene terminates in its exact bounded frame count and restores control	unchecked
+2026-12-28T06:12:33Z	m1-core-state	run	no-commit	213b153ae32cf72e	exit 0, 1.3 s	holds
+2026-12-28T06:12:34Z	m1-flow-transitions	run	no-commit	c38906c97dd3dcc3	exit 0, 0.9 s	holds
+2026-12-28T06:12:35Z	m1-input-sram-precondition	run	no-commit	1e6558fe252e1e14	exit 0, 1.5 s	holds
+2026-12-28T06:12:36Z	m1-player-movement-postcondition	run	no-commit	49e9ccc2255c2301	exit 0, 1.6 s	holds
+2026-12-28T06:12:38Z	m1-zero-alloc-determinism-invariant	run	no-commit	5c3cbf2b62757b4c	exit 0, 1.7 s	holds
+2026-12-28T06:12:39Z	m1-scroll-death-liveness	run	no-commit	ce74b30686c3262a	exit 0, 2.5 s	holds
+2026-12-28T06:31:51Z	m1-scroll-death-liveness	amend	no-commit	77175368a5b2a485	was {"property":"Every horizontal 64f scroll, vertical 44f scroll with 32 px dungeon auto-walk, 44f subscreen slide, 100f dying sequence, 540/360/360f attract loop, and 300f ending cutscene terminates in its exact bounded frame count and restores control","covers":"zelda_core/src/player.blood,zelda_core/src/flow.blood","command":"(PATH=\"$HOME/.blood/bin:$PATH\" BLOOD_NO_VERDICT_CACHE=1 blood test -k \"scroll_\" && PATH=\"$HOME/.blood/bin:$PATH\" BLOOD_NO_VERDICT_CACHE=1 blood test -k \"dungeon_scroll\" && PATH=\"$HOME/.blood/bin:$PATH\" BLOOD_NO_VERDICT_CACHE=1 blood test -k \"screen_enemy_history\") || { echo \"FAIL m1-scroll-death-liveness check_failed\"; exit 1; }","level":"bounded"} evidence: Auditor non-blocking note (iter1_auditor): expand m1-scroll-death-liveness command to directly execute scroll, dungeon autowalk, history, and all flow-timer liveness tests (title/attract, subscreen slide, dying 100f, ending 300f)	unchecked
+2026-12-28T06:32:00Z	m1-core-state	run	no-commit	213b153ae32cf72e	exit 0, 1.2 s	holds
+2026-12-28T06:32:01Z	m1-flow-transitions	run	no-commit	168299b89e6927a6	exit 0, 0.8 s	holds
+2026-12-28T06:32:02Z	m1-input-sram-precondition	run	no-commit	1e6558fe252e1e14	exit 0, 1.2 s	holds
+2026-12-28T06:32:03Z	m1-player-movement-postcondition	run	no-commit	e4b7bdf6e48cb402	exit 0, 1.7 s	holds
+2026-12-28T06:32:05Z	m1-zero-alloc-determinism-invariant	run	no-commit	0d9c9df430decffa	exit 0, 1.7 s	holds
+2026-12-28T06:32:06Z	m1-scroll-death-liveness	run	no-commit	77175368a5b2a485	exit 0, 6.3 s	holds
+2026-12-28T06:32:25Z	m1-flow-transitions	sync	no-commit	168299b89e6927a6	Iter2 fix: guarded flow_step_gameplay against START/SELECT/BTN_QUICKSAVE during dungeon autowalk_fp > 0 and reset room/candle transient fields on CONTINUE; verified with blood test -k flow_	holds
+2026-12-28T06:32:26Z	m1-player-movement-postcondition	sync	no-commit	e4b7bdf6e48cb402	Iter2 fix: guarded apply_player_damage during autowalk, checked collides_terrain before out_edge start_scroll on all 4 edges, and reclaimed freed !valid slots with FIFO compaction in screen history; verified with blood test -k player_ and iframes_	holds
+2026-12-28T06:32:26Z	m1-zero-alloc-determinism-invariant	sync	no-commit	0d9c9df430decffa	Iter2 fix: verified flow.blood and player.blood changes keep zero per-frame heap allocations (@budget(max_heap_allocs: 0)) and bit-exact determinism	holds
+2026-12-28T08:20:03Z	m1-core-state	run	no-commit	4c003fd586e3a339	exit 0, 1.6 s	holds
+2026-12-28T08:20:05Z	m1-core-state	sync	no-commit	4c003fd586e3a339	M2 integration preserved 100% M1 invariants and all 22/22 M1 tests pass	holds
+2026-12-28T08:20:06Z	m1-flow-transitions	run	no-commit	14c140c86b947d32	exit 0, 1.2 s	holds
+2026-12-28T08:20:07Z	m1-flow-transitions	sync	no-commit	14c140c86b947d32	M2 integration preserved 100% M1 invariants and all 22/22 M1 tests pass	holds
+2026-12-28T08:20:07Z	m1-player-movement-postcondition	run	no-commit	472169b189630da2	exit 0, 2.1 s	holds
+2026-12-28T08:20:10Z	m1-player-movement-postcondition	sync	no-commit	472169b189630da2	M2 integration preserved 100% M1 invariants and all 22/22 M1 tests pass	holds
+2026-12-28T08:20:10Z	m1-zero-alloc-determinism-invariant	run	no-commit	0f1871d22f8a26ac	exit 0, 2.4 s	holds
+2026-12-28T08:20:13Z	m1-zero-alloc-determinism-invariant	sync	no-commit	0f1871d22f8a26ac	M2 integration preserved 100% M1 invariants and all 22/22 M1 tests pass	holds
+2026-12-28T08:20:13Z	m1-scroll-death-liveness	run	no-commit	df1a6dd7d8b3ce45	exit 0, 6.6 s	holds
+2026-12-28T08:20:20Z	m1-scroll-death-liveness	sync	no-commit	df1a6dd7d8b3ce45	M2 integration preserved 100% M1 invariants and all 22/22 M1 tests pass	holds
+2026-12-28T08:20:32Z	m2-overworld-grid-state	add	no-commit	98c7d86a81de8d1f	All 128 First Quest and 128 Second Quest overworld screens have valid biomes, aligned border connectivity, exact Table B dungeon and cave descriptors, non-colliding misc flag bits, and Copy structs within 64 bytes	unchecked
+2026-12-28T08:20:33Z	m2-overworld-puzzle-transitions	add	no-commit	d11d66768c51d495	Lost Woods loops West until exact N-W-S-W, Lost Hills loops North until 4 consecutive North exits, Eastmost Peninsula opens P-2 north to P-1, Raft auto-sails single docks safely, and all 4 Warp Halls teleport to the other 3 landings	unchecked
+2026-12-28T08:20:33Z	m2-cave-gate-precondition	add	no-commit	76c191c62e1e0db6	Sword caves withhold White Sword below 5 max hearts and Magical Sword below 12 max hearts regardless of current HP, Potion Shops stay locked until Letter is shown, shops and gambling refuse insufficient rupees, and Bracelet rocks refuse pushes without Power Bracelet	unchecked
+2026-12-28T08:20:33Z	m2-secret-choice-persistence-postcondition	add	no-commit	d01d8048583ff0ae	All 6 overworld secret reveals persist in overworld_secrets, picking Red Potion in any Choice Cave permanently sets overworld_hc_taken and forfeits that Heart Container, and Secret Moblins and Door Repairs execute at most once via overworld_misc_flags across SRAM round-trip	unchecked
+2026-12-28T08:20:33Z	m2-economy-zero-alloc-invariant	add	no-commit	2bf4c810fa4a62a1	Wallet rupees remain strictly clamped in 0..255 across all shop purchases, gambling outcomes, moblin gifts, and door repairs, all overworld and cave rendering uses authentic 2C02 palette colors, and overworld and cave ticks perform strictly zero heap allocations	unchecked
+2026-12-28T08:20:34Z	m2-rupee-tick-cave-exit-liveness	add	no-commit	2baa06cb5839bf4b	Every animated rupee delta steps by 1 every 2 frames with RupeeTick SFX, locks cave south exit while pending, terminates in exact 2 times clamped delta frames, and restores Link to the saved overworld entrance coordinates	unchecked
+2026-12-28T08:23:26Z	m2-overworld-grid-state	run	no-commit	98c7d86a81de8d1f	exit 0, 1.5 s	holds
+2026-12-28T08:23:28Z	m2-overworld-puzzle-transitions	run	no-commit	d11d66768c51d495	exit 0, 1.8 s	holds
+2026-12-28T08:23:30Z	m2-cave-gate-precondition	run	no-commit	76c191c62e1e0db6	exit 0, 2.8 s	holds
+2026-12-28T08:23:33Z	m2-secret-choice-persistence-postcondition	run	no-commit	d01d8048583ff0ae	exit 0, 2.9 s	holds
+2026-12-28T08:23:36Z	m2-economy-zero-alloc-invariant	run	no-commit	2bf4c810fa4a62a1	exit 0, 2.5 s	holds
+2026-12-28T08:23:38Z	m2-rupee-tick-cave-exit-liveness	run	no-commit	2baa06cb5839bf4b	exit 0, 0.7 s	holds
+2026-12-28T08:50:47Z	m1-core-state	run	no-commit	4c003fd586e3a339	exit 0, 2 s	holds
+2026-12-28T08:50:49Z	m1-flow-transitions	run	no-commit	14c140c86b947d32	exit 0, 1.6 s	holds
+2026-12-28T08:50:51Z	m1-input-sram-precondition	run	no-commit	1e6558fe252e1e14	exit 0, 1.8 s	holds
+2026-12-28T08:50:53Z	m1-player-movement-postcondition	run	no-commit	ac6d8d1dcfccb3fc	exit 0, 2.3 s	holds
+2026-12-28T08:50:55Z	m1-zero-alloc-determinism-invariant	run	no-commit	475984292a0c309f	exit 0, 2.4 s	holds
+2026-12-28T08:50:58Z	m1-scroll-death-liveness	run	no-commit	cec8b5398a6fcffc	exit 0, 6.8 s	holds
+2026-12-28T08:51:04Z	m2-overworld-grid-state	run	no-commit	98c7d86a81de8d1f	exit 0, 1.7 s	holds
+2026-12-28T08:51:06Z	m2-overworld-puzzle-transitions	run	no-commit	1327b97806aff2ed	exit 0, 2.1 s	holds
+2026-12-28T08:51:08Z	m2-cave-gate-precondition	run	no-commit	f58c57b89c7f2eb7	exit 0, 2.8 s	holds
+2026-12-28T08:51:11Z	m2-secret-choice-persistence-postcondition	run	no-commit	cab27dfc732b41dd	exit 0, 3 s	holds
+2026-12-28T08:51:14Z	m2-economy-zero-alloc-invariant	run	no-commit	e7af3865c947cad0	exit 0, 2.7 s	holds
+2026-12-28T08:51:17Z	m2-rupee-tick-cave-exit-liveness	run	no-commit	baa7689d835f08b7	exit 0, 1 s	holds
+2026-12-28T08:51:36Z	m1-player-movement-postcondition	sync	no-commit	ac6d8d1dcfccb3fc	Added update_ladder_dismount(mut g) at end of player_step_knockback in player.blood; all player_ and iframes_ tests pass.	holds
+2026-12-28T08:51:36Z	m1-zero-alloc-determinism-invariant	sync	no-commit	475984292a0c309f	Verified player_step_knockback ladder dismount keeps hot loop strictly 0 heap allocs and 2C02 deterministic.	holds
+2026-12-28T08:51:36Z	m1-scroll-death-liveness	sync	no-commit	cec8b5398a6fcffc	Verified player_step_knockback ladder dismount preserves all scroll, dying, attract, and ending frame bounds.	holds
+2026-12-28T08:51:37Z	m2-overworld-puzzle-transitions	sync	no-commit	1327b97806aff2ed	Reset lost_woods_step/lost_hills_step in enter_cave/exit_cave, cleared clock_active/knockback_frames across non-scroll transitions, added update_ladder_dismount to player_step_knockback.	holds
+2026-12-28T08:51:37Z	m2-cave-gate-precondition	sync	no-commit	f58c57b89c7f2eb7	Added ow_commit_sram_dirty atomic sync across all overworld dirty sites, preserved SecretChime on Potion Shop unlock, guarded Blue Candle lock inside spawn.	holds
+2026-12-28T08:51:37Z	m2-secret-choice-persistence-postcondition	sync	no-commit	cab27dfc732b41dd	Replaced all bare mark_dirty calls with ow_commit_sram_dirty (sync_active_slot_to_sram + mark_dirty) after mutations/rupee deltas, added gamble/hint sync and potion B-slot cleanup.	holds
+2026-12-28T08:51:38Z	m2-economy-zero-alloc-invariant	sync	no-commit	e7af3865c947cad0	Verified ow_commit_sram_dirty and live WASM auto-save smoke pass with 0 heap allocations and strict PAL_2C02[0..15] colors.	holds
+2026-12-28T08:51:38Z	m2-rupee-tick-cave-exit-liveness	sync	no-commit	baa7689d835f08b7	Verified DoorRepair/Shop/Moblin/Gamble/PaidHint rupee deltas queue before ow_commit_sram_dirty and preserve exact 2*|D| tick lock.	holds
+2026-12-28T10:00:09Z	m3-dungeon-graph-state	add	no-commit	88f8fd9a93f48bce	All 18 Q1 and Q2 dungeons (401 active rooms) have valid silhouettes, strict door reciprocity, safe 176-tile templates, zero trap rooms, valid Copy struct bounds <=64B, and 2^L adversarial solvability with zero softlocks	unchecked
+2026-12-28T10:00:10Z	m3-doors-puzzles-transitions	add	no-commit	2bd17b381013ca00	All 5 dungeon door types, push blocks, dark rooms, side-view basements, 2-ladder tunnels, 10-rupee bosses, and Q2 walk-through walls transition cleanly with single-source collision and rendering	unchecked
+2026-12-28T10:00:10Z	m3-l9-gate-keys-precondition	add	no-commit	5b402ed10f94154e	Level 9 refuses entry and locks its inner gate below 8 Triforce shards, locked doors refuse at 0 keys without Magical Key, Bomb+4 refuses below 100 rupees, and Q2 Muggers strictly refuse below 50 rupees or below 4 max hearts	unchecked
+2026-12-28T10:00:10Z	m3-dungeon-sram-postcondition	add	no-commit	f34ec0e93a494e32	Locked doors, bombed walls, Map, Compass, floor keys, basement items, Rupee Bosses, Hungry Goriya, Bomb+4 upgrades, Q2 Muggers, Bosses, and Triforce shards persist atomically across 2048-byte SRAM round-trip while transient states roll back on RETRY	unchecked
+2026-12-28T10:00:10Z	m3-dungeon-zero-alloc-visual-invariant	add	no-commit	89d08ca1b7a06e8a	Dungeon hot loops execute with strictly zero heap allocations, all 9 dungeon themes and basements render purely in 2C02 palette colors, Walk-Through and Bombable walls match solid walls pixel-for-pixel, and live WASM M1+M2+M3 smoke passes with 0 host imports	unchecked
+2026-12-28T10:00:11Z	m3-entry-exit-continue-liveness	add	no-commit	5df560f92a7989a3	Overworld dungeon entrance 14-frame curtains, 22-frame scroll auto-walks, Dungeon CONTINUE Overworld return coordinates, Hint Old Man torch retaliation, and Triforce shard warps terminate cleanly onto dry walkable tiles	unchecked
+2026-12-28T10:00:27Z	m3-dungeon-graph-state	run	no-commit	f7e18d95e9cf3588	exit 1, 0.8 s	broken
+2026-12-28T10:02:05Z	m1-core-state	run	no-commit	07ee62c95965219a	exit 0, 1.6 s	holds
+2026-12-28T10:02:07Z	m1-flow-transitions	run	no-commit	92fab97150cb42c4	exit 0, 1.1 s	holds
+2026-12-28T10:02:08Z	m1-input-sram-precondition	run	no-commit	1e6558fe252e1e14	exit 0, 1.7 s	holds
+2026-12-28T10:02:09Z	m1-player-movement-postcondition	run	no-commit	f6e5f9c23487be35	exit 0, 2.1 s	holds
+2026-12-28T10:02:11Z	m1-zero-alloc-determinism-invariant	run	no-commit	433bea01a709ff80	exit 0, 2.4 s	holds
+2026-12-28T10:02:14Z	m1-scroll-death-liveness	run	no-commit	edd842d51043d9d1	exit 0, 7.4 s	holds
+2026-12-28T10:02:21Z	m2-overworld-grid-state	run	no-commit	fde709c53f57acd2	exit 0, 1.5 s	holds
+2026-12-28T10:02:23Z	m2-overworld-puzzle-transitions	run	no-commit	cf4b0c0d90ff3996	exit 0, 2.2 s	holds
+2026-12-28T10:02:25Z	m2-cave-gate-precondition	run	no-commit	99fdd216108ccd82	exit 0, 3.1 s	holds
+2026-12-28T10:02:28Z	m2-secret-choice-persistence-postcondition	run	no-commit	dd2be2d1a80a945f	exit 0, 3.2 s	holds
+2026-12-28T10:02:31Z	m2-economy-zero-alloc-invariant	run	no-commit	4eae97b2860e972d	exit 0, 2.9 s	holds
+2026-12-28T10:02:34Z	m2-rupee-tick-cave-exit-liveness	run	no-commit	71e9136cc775a483	exit 0, 1.1 s	holds
+2026-12-28T10:02:35Z	m3-dungeon-graph-state	run	no-commit	88f8fd9a93f48bce	exit 0, 1.6 s	holds
+2026-12-28T10:02:37Z	m3-doors-puzzles-transitions	run	no-commit	2bd17b381013ca00	exit 0, 2.1 s	holds
+2026-12-28T10:02:39Z	m3-l9-gate-keys-precondition	run	no-commit	5b402ed10f94154e	exit 0, 1.1 s	holds
+2026-12-28T10:02:40Z	m3-dungeon-sram-postcondition	run	no-commit	f34ec0e93a494e32	exit 0, 2.3 s	holds
+2026-12-28T10:02:42Z	m3-dungeon-zero-alloc-visual-invariant	run	no-commit	89d08ca1b7a06e8a	exit 0, 3.1 s	holds
+2026-12-28T10:02:46Z	m3-entry-exit-continue-liveness	run	no-commit	5df560f92a7989a3	exit 0, 1.2 s	holds
+2026-12-28T10:02:55Z	m1-core-state	sync	no-commit	07ee62c95965219a	Reviewed M3 dungeon wiring changes and verified property holds on fresh run	holds
+2026-12-28T10:02:55Z	m1-flow-transitions	sync	no-commit	92fab97150cb42c4	Reviewed M3 dungeon wiring changes and verified property holds on fresh run	holds
+2026-12-28T10:02:55Z	m1-player-movement-postcondition	sync	no-commit	f6e5f9c23487be35	Reviewed M3 dungeon wiring changes and verified property holds on fresh run	holds
+2026-12-28T10:02:55Z	m1-zero-alloc-determinism-invariant	sync	no-commit	433bea01a709ff80	Reviewed M3 dungeon wiring changes and verified property holds on fresh run	holds
+2026-12-28T10:02:55Z	m1-scroll-death-liveness	sync	no-commit	edd842d51043d9d1	Reviewed M3 dungeon wiring changes and verified property holds on fresh run	holds
+2026-12-28T10:02:56Z	m2-overworld-grid-state	sync	no-commit	fde709c53f57acd2	Reviewed M3 dungeon wiring changes and verified property holds on fresh run	holds
+2026-12-28T10:02:56Z	m2-overworld-puzzle-transitions	sync	no-commit	cf4b0c0d90ff3996	Reviewed M3 dungeon wiring changes and verified property holds on fresh run	holds
+2026-12-28T10:02:56Z	m2-cave-gate-precondition	sync	no-commit	99fdd216108ccd82	Reviewed M3 dungeon wiring changes and verified property holds on fresh run	holds
+2026-12-28T10:02:57Z	m2-secret-choice-persistence-postcondition	sync	no-commit	dd2be2d1a80a945f	Reviewed M3 dungeon wiring changes and verified property holds on fresh run	holds
+2026-12-28T10:02:57Z	m2-economy-zero-alloc-invariant	sync	no-commit	4eae97b2860e972d	Reviewed M3 dungeon wiring changes and verified property holds on fresh run	holds
+2026-12-28T10:02:57Z	m2-rupee-tick-cave-exit-liveness	sync	no-commit	71e9136cc775a483	Reviewed M3 dungeon wiring changes and verified property holds on fresh run	holds
+2026-12-28T10:32:37Z	m1-core-state	run	no-commit	da9b75aece8f4cc2	exit 0, 1.8 s	holds
+2026-12-28T10:32:39Z	m1-core-state	sync	no-commit	da9b75aece8f4cc2	Iter 2 M3 remediation verified	holds
+2026-12-28T10:32:40Z	m1-flow-transitions	run	no-commit	628a0c2b1b3216d5	exit 0, 1.4 s	holds
+2026-12-28T10:32:41Z	m1-flow-transitions	sync	no-commit	628a0c2b1b3216d5	Iter 2 M3 remediation verified	holds
+2026-12-28T10:32:42Z	m1-zero-alloc-determinism-invariant	run	no-commit	8d669fc4256b2369	exit 0, 2.7 s	holds
+2026-12-28T10:32:44Z	m1-zero-alloc-determinism-invariant	sync	no-commit	8d669fc4256b2369	Iter 2 M3 remediation verified	holds
+2026-12-28T10:32:45Z	m1-scroll-death-liveness	run	no-commit	ff851215447fda8a	exit 0, 7.8 s	holds
+2026-12-28T10:32:53Z	m1-scroll-death-liveness	sync	no-commit	ff851215447fda8a	Iter 2 M3 remediation verified	holds
+2026-12-28T10:32:53Z	m2-overworld-grid-state	run	no-commit	8df6084be92daa10	exit 0, 1.6 s	holds
+2026-12-28T10:32:55Z	m2-overworld-grid-state	sync	no-commit	8df6084be92daa10	Iter 2 M3 remediation verified	holds
+2026-12-28T10:32:55Z	m2-economy-zero-alloc-invariant	run	no-commit	c92191905bb3dc6f	exit 0, 3 s	holds
+2026-12-28T10:32:58Z	m2-economy-zero-alloc-invariant	sync	no-commit	c92191905bb3dc6f	Iter 2 M3 remediation verified	holds
+2026-12-28T10:32:59Z	m2-rupee-tick-cave-exit-liveness	run	no-commit	f01f701363b13687	exit 0, 1.2 s	holds
+2026-12-28T10:33:00Z	m2-rupee-tick-cave-exit-liveness	sync	no-commit	f01f701363b13687	Iter 2 M3 remediation verified	holds
+2026-12-28T10:33:00Z	m3-dungeon-graph-state	run	no-commit	5fbd1292798853b2	exit 0, 2 s	holds
+2026-12-28T10:33:03Z	m3-dungeon-graph-state	sync	no-commit	5fbd1292798853b2	Iter 2 M3 remediation verified	holds
+2026-12-28T10:33:03Z	m3-doors-puzzles-transitions	run	no-commit	5f87c9c605b14b24	exit 0, 2.4 s	holds
+2026-12-28T10:33:06Z	m3-doors-puzzles-transitions	sync	no-commit	5f87c9c605b14b24	Iter 2 M3 remediation verified	holds
+2026-12-28T10:33:06Z	m3-l9-gate-keys-precondition	run	no-commit	5a52c377b5dafb91	exit 0, 1.2 s	holds
+2026-12-28T10:33:07Z	m3-l9-gate-keys-precondition	sync	no-commit	5a52c377b5dafb91	Iter 2 M3 remediation verified	holds
+2026-12-28T10:33:08Z	m3-dungeon-sram-postcondition	run	no-commit	e1d112ca7b53dd6e	exit 0, 2.4 s	holds
+2026-12-28T10:33:10Z	m3-dungeon-sram-postcondition	sync	no-commit	e1d112ca7b53dd6e	Iter 2 M3 remediation verified	holds
+2026-12-28T10:33:10Z	m3-dungeon-zero-alloc-visual-invariant	run	no-commit	eb29ce1c04bc6b07	exit 0, 3.2 s	holds
+2026-12-28T10:33:14Z	m3-dungeon-zero-alloc-visual-invariant	sync	no-commit	eb29ce1c04bc6b07	Iter 2 M3 remediation verified	holds
+2026-12-28T10:33:14Z	m3-entry-exit-continue-liveness	run	no-commit	aac53751451ad1be	exit 0, 1.1 s	holds
+2026-12-28T10:33:15Z	m3-entry-exit-continue-liveness	sync	no-commit	aac53751451ad1be	Iter 2 M3 remediation verified	holds
+2026-12-28T11:06:56Z	m3-dungeon-graph-state	run	no-commit	5fbd1292798853b2	exit 0, 1.8 s	holds
+2026-12-28T11:06:58Z	m3-doors-puzzles-transitions	run	no-commit	f41282595650f81b	exit 0, 2.3 s	holds
+2026-12-28T11:07:00Z	m3-doors-puzzles-transitions	sync	no-commit	f41282595650f81b	Iter 3 M3 return-shutter & boss-retreat fix verified	holds
+2026-12-28T11:07:01Z	m3-l9-gate-keys-precondition	run	no-commit	3524358f58e3b190	exit 0, 1.2 s	holds
+2026-12-28T11:07:02Z	m3-l9-gate-keys-precondition	sync	no-commit	3524358f58e3b190	Iter 3 M3 return-shutter & boss-retreat fix verified	holds
+2026-12-28T11:07:02Z	m3-dungeon-sram-postcondition	run	no-commit	a53221d1f1105994	exit 0, 2.2 s	holds
+2026-12-28T11:07:05Z	m3-dungeon-sram-postcondition	sync	no-commit	a53221d1f1105994	Iter 3 M3 return-shutter & boss-retreat fix verified	holds
+2026-12-28T11:07:05Z	m3-dungeon-zero-alloc-visual-invariant	run	no-commit	ffd5132f48e6d765	exit 0, 3 s	holds
+2026-12-28T11:07:08Z	m3-dungeon-zero-alloc-visual-invariant	sync	no-commit	ffd5132f48e6d765	Iter 3 M3 return-shutter & boss-retreat fix verified	holds
+2026-12-28T11:07:09Z	m3-entry-exit-continue-liveness	run	no-commit	76eaa01656806234	exit 0, 1.1 s	holds
+2026-12-28T11:07:10Z	m3-entry-exit-continue-liveness	sync	no-commit	76eaa01656806234	Iter 3 M3 return-shutter & boss-retreat fix verified	holds
+2026-12-28T11:36:12Z	m3-dungeon-graph-state	run	no-commit	8fe6e3695d01d7c9	exit 0, 2 s	holds
+2026-12-28T11:36:14Z	m3-dungeon-graph-state	sync	no-commit	8fe6e3695d01d7c9	Iter 4 M3 strict visited-only return shutter & M4 enemy sync verified	holds
+2026-12-28T11:36:15Z	m3-doors-puzzles-transitions	run	no-commit	40e47076aea63e82	exit 0, 3 s	holds
+2026-12-28T11:36:18Z	m3-doors-puzzles-transitions	sync	no-commit	40e47076aea63e82	Iter 4 M3 strict visited-only return shutter & M4 enemy sync verified	holds
+2026-12-28T11:36:18Z	m3-l9-gate-keys-precondition	run	no-commit	c4374a8abc8995c7	exit 0, 1.5 s	holds
+2026-12-28T11:36:20Z	m3-l9-gate-keys-precondition	sync	no-commit	c4374a8abc8995c7	Iter 4 M3 strict visited-only return shutter & M4 enemy sync verified	holds
+2026-12-28T11:36:20Z	m3-dungeon-sram-postcondition	run	no-commit	50b5f04a3d3eb5ce	exit 0, 2.8 s	holds
+2026-12-28T11:36:24Z	m3-dungeon-sram-postcondition	sync	no-commit	50b5f04a3d3eb5ce	Iter 4 M3 strict visited-only return shutter & M4 enemy sync verified	holds
+2026-12-28T11:36:24Z	m3-dungeon-zero-alloc-visual-invariant	run	no-commit	b30bffcab5636bd3	exit 0, 3.8 s	holds
+2026-12-28T11:36:28Z	m3-dungeon-zero-alloc-visual-invariant	sync	no-commit	b30bffcab5636bd3	Iter 4 M3 strict visited-only return shutter & M4 enemy sync verified	holds
+2026-12-28T11:36:28Z	m3-entry-exit-continue-liveness	run	no-commit	ad6a45ba9debd117	exit 0, 1.2 s	holds
+2026-12-28T11:36:30Z	m3-entry-exit-continue-liveness	sync	no-commit	ad6a45ba9debd117	Iter 4 M3 strict visited-only return shutter & M4 enemy sync verified	holds
+2026-12-28T12:40:42Z	m4-combat-tables-bestiary-state	add	no-commit	31c0c80da673e19d	All 10 Overworld enemy families, 128-screen encounter table, Armos/Ghini statue wakes, Raft arrival dock safe zones, 6-screen Overworld persistence, and all 401 dungeon room combat spawns keep valid Copy struct bounds <=64B and clearable room states	unchecked
+2026-12-28T12:40:42Z	m4-weapons-shield-ai-transitions	add	no-commit	33a19feb0943ab65	Swords (1/2/4 dmg), Full-HP Sword Beam with 4 diagonal sparks, all 8 B-items across Overworld and Dungeon, Small vs Magical Shield blocking matrix, Zol/Vire splits, Like Like engulfment, Wallmaster warp, and Q1/Q2 Bubbles transition faithfully	unchecked
+2026-12-28T12:40:43Z	m4-boss-weakness-precondition	add	no-commit	ff788ef9c8b5edff	All 7 dungeon bosses and Patra strictly enforce authentic NES immunities and weak points including Dodongo Bomb swallow/smoke-stun, Digdogger Recorder shrink/split, Gohma open-eye Arrow-only vulnerability, Patra 8-eye shield, and Bow/Arrow/Rupee gating	unchecked
+2026-12-28T12:40:43Z	m4-drops-21f-puff-postcondition	add	no-commit	c7f1289c5e1ce40a	Dual Kill-Counter drop tables A/B/C/D/X emit forced 10th-kill 5R/4B and 16th-kill Fairy strictly at frame 21 of death puff, store Group X 10th-kill rewards while skipping 16th-kill Fairy, cancel pending forced drops on Link damage during puff, and chain-kill Grave Ghinis	unchecked
+2026-12-28T12:40:43Z	m4-combat-zero-alloc-determinism-invariant	add	no-commit	4f302b06d743b0e6	Full M4 combat hot loops execute with strictly zero heap allocations, bit-exact determinism across RGBA/PCM/telemetry/SRAM, authentic 2C02 palette colors, Clock contact/Peahat invariants, Low-HP audio priority, and live WASM M1+M2+M3+M4 smoke with 0 host imports	unchecked
+2026-12-28T12:40:43Z	m4-ganon-zelda-ending-liveness	add	no-commit	b2697f22852d6d5c	Ganon requires 15 melee sword damage while cloaked to enter his 180-frame brown/red stun window, recovers if stun expires without Silver Arrow, and falls to Silver Arrow to spawn Triforce of Power, unlock Princess Zelda, and complete Ending/Credits into Quest 2	unchecked
+2026-12-28T12:41:35Z	m1-core-state	run	no-commit	b968ae0278cc42f5	exit 0, 2 s	holds
+2026-12-28T12:41:37Z	m1-flow-transitions	run	no-commit	769850217ee5ff48	exit 0, 1.4 s	holds
+2026-12-28T12:41:39Z	m1-input-sram-precondition	run	no-commit	1e6558fe252e1e14	exit 0, 2 s	holds
+2026-12-28T12:41:41Z	m1-player-movement-postcondition	run	no-commit	605ddc061db8742c	exit 0, 2.9 s	holds
+2026-12-28T12:41:43Z	m1-zero-alloc-determinism-invariant	run	no-commit	65f5a86171c4ff3d	exit 0, 5.4 s	holds
+2026-12-28T12:41:49Z	m1-scroll-death-liveness	run	no-commit	ba25a3db50ecfbfc	exit 0, 9.5 s	holds
+2026-12-28T12:41:58Z	m2-overworld-grid-state	run	no-commit	09ae148c65ab7962	exit 0, 1.8 s	holds
+2026-12-28T12:42:00Z	m2-overworld-puzzle-transitions	run	no-commit	348493af62b769b4	exit 0, 2.6 s	holds
+2026-12-28T12:42:03Z	m2-cave-gate-precondition	run	no-commit	dcebdefaffd1bb2f	exit 0, 4 s	holds
+2026-12-28T12:42:07Z	m2-secret-choice-persistence-postcondition	run	no-commit	6ecdd682e7bb83cc	exit 0, 3.8 s	holds
+2026-12-28T12:42:10Z	m2-economy-zero-alloc-invariant	run	no-commit	8f505d31e768684f	exit 0, 3.4 s	holds
+2026-12-28T12:42:14Z	m2-rupee-tick-cave-exit-liveness	run	no-commit	f35aa135ba454efe	exit 0, 1.2 s	holds
+2026-12-28T12:42:15Z	m3-dungeon-graph-state	run	no-commit	a67cc587656dde3b	exit 0, 2.4 s	holds
+2026-12-28T12:42:18Z	m3-doors-puzzles-transitions	run	no-commit	915c6db5449f62d7	exit 0, 3 s	holds
+2026-12-28T12:42:20Z	m3-l9-gate-keys-precondition	run	no-commit	23990a5e13188c8c	exit 0, 1.3 s	holds
+2026-12-28T12:42:22Z	m3-dungeon-sram-postcondition	run	no-commit	2b8116db093a29f7	exit 0, 2.7 s	holds
+2026-12-28T12:42:24Z	m3-dungeon-zero-alloc-visual-invariant	run	no-commit	461fd55d64e5d267	exit 0, 3.5 s	holds
+2026-12-28T12:42:28Z	m3-entry-exit-continue-liveness	run	no-commit	95e37b8d4cc0db1f	exit 0, 1.4 s	holds
+2026-12-28T12:42:29Z	m4-combat-tables-bestiary-state	run	no-commit	31c0c80da673e19d	exit 0, 2.4 s	holds
+2026-12-28T12:42:32Z	m4-weapons-shield-ai-transitions	run	no-commit	33a19feb0943ab65	exit 0, 3.2 s	holds
+2026-12-28T12:42:35Z	m4-boss-weakness-precondition	run	no-commit	ff788ef9c8b5edff	exit 0, 1.8 s	holds
+2026-12-28T12:42:37Z	m4-drops-21f-puff-postcondition	run	no-commit	c7f1289c5e1ce40a	exit 0, 1.3 s	holds
+2026-12-28T12:42:38Z	m4-combat-zero-alloc-determinism-invariant	run	no-commit	4f302b06d743b0e6	exit 0, 3.1 s	holds
+2026-12-28T12:42:41Z	m4-ganon-zelda-ending-liveness	run	no-commit	b2697f22852d6d5c	exit 0, 1.4 s	holds
+2026-12-28T12:42:43Z	m1-core-state	sync	no-commit	b968ae0278cc42f5	Reviewed M4 combat integration diffs in covered files and verified row command passes post-M4.	holds
+2026-12-28T12:42:43Z	m1-flow-transitions	sync	no-commit	769850217ee5ff48	Reviewed M4 combat integration diffs in covered files and verified row command passes post-M4.	holds
+2026-12-28T12:42:43Z	m1-player-movement-postcondition	sync	no-commit	605ddc061db8742c	Reviewed M4 combat integration diffs in covered files and verified row command passes post-M4.	holds
+2026-12-28T12:42:43Z	m1-zero-alloc-determinism-invariant	sync	no-commit	65f5a86171c4ff3d	Reviewed M4 combat integration diffs in covered files and verified row command passes post-M4.	holds
+2026-12-28T12:42:44Z	m1-scroll-death-liveness	sync	no-commit	ba25a3db50ecfbfc	Reviewed M4 combat integration diffs in covered files and verified row command passes post-M4.	holds
+2026-12-28T12:42:44Z	m2-overworld-grid-state	sync	no-commit	09ae148c65ab7962	Reviewed M4 combat integration diffs in covered files and verified row command passes post-M4.	holds
+2026-12-28T12:42:44Z	m2-overworld-puzzle-transitions	sync	no-commit	348493af62b769b4	Reviewed M4 combat integration diffs in covered files and verified row command passes post-M4.	holds
+2026-12-28T12:42:44Z	m2-cave-gate-precondition	sync	no-commit	dcebdefaffd1bb2f	Reviewed M4 combat integration diffs in covered files and verified row command passes post-M4.	holds
+2026-12-28T12:42:45Z	m2-secret-choice-persistence-postcondition	sync	no-commit	6ecdd682e7bb83cc	Reviewed M4 combat integration diffs in covered files and verified row command passes post-M4.	holds
+2026-12-28T12:42:45Z	m2-economy-zero-alloc-invariant	sync	no-commit	8f505d31e768684f	Reviewed M4 combat integration diffs in covered files and verified row command passes post-M4.	holds
+2026-12-28T12:42:45Z	m2-rupee-tick-cave-exit-liveness	sync	no-commit	f35aa135ba454efe	Reviewed M4 combat integration diffs in covered files and verified row command passes post-M4.	holds
+2026-12-28T12:42:45Z	m3-dungeon-graph-state	sync	no-commit	a67cc587656dde3b	Reviewed M4 combat integration diffs in covered files and verified row command passes post-M4.	holds
+2026-12-28T12:42:46Z	m3-doors-puzzles-transitions	sync	no-commit	915c6db5449f62d7	Reviewed M4 combat integration diffs in covered files and verified row command passes post-M4.	holds
+2026-12-28T12:42:46Z	m3-l9-gate-keys-precondition	sync	no-commit	23990a5e13188c8c	Reviewed M4 combat integration diffs in covered files and verified row command passes post-M4.	holds
+2026-12-28T12:42:46Z	m3-dungeon-sram-postcondition	sync	no-commit	2b8116db093a29f7	Reviewed M4 combat integration diffs in covered files and verified row command passes post-M4.	holds
+2026-12-28T12:42:46Z	m3-dungeon-zero-alloc-visual-invariant	sync	no-commit	461fd55d64e5d267	Reviewed M4 combat integration diffs in covered files and verified row command passes post-M4.	holds
+2026-12-28T12:42:47Z	m3-entry-exit-continue-liveness	sync	no-commit	95e37b8d4cc0db1f	Reviewed M4 combat integration diffs in covered files and verified row command passes post-M4.	holds
+2026-12-28T13:15:21Z	m1-core-state	run	no-commit	730fe9061ffe3404	exit 0, 1.7 s	holds
+2026-12-28T13:15:22Z	m1-core-state	sync	no-commit	730fe9061ffe3404	Iteration 2 M4 remediation verified green after combat_ai_tests.blood rename, Like Like engulfment/contact/anti-softlock fix, EnemyBoomerang deflection, Book+Rod water/bush/grace fix, live scroll BossRoar SFX, Gleeok single-kill/drop-race fix, and 24/24 red proof refresh	holds
+2026-12-28T13:15:23Z	m1-player-movement-postcondition	run	no-commit	d9dfef2c33f38907	exit 0, 2.5 s	holds
+2026-12-28T13:15:25Z	m1-player-movement-postcondition	sync	no-commit	d9dfef2c33f38907	Iteration 2 M4 remediation verified green after combat_ai_tests.blood rename, Like Like engulfment/contact/anti-softlock fix, EnemyBoomerang deflection, Book+Rod water/bush/grace fix, live scroll BossRoar SFX, Gleeok single-kill/drop-race fix, and 24/24 red proof refresh	holds
+2026-12-28T13:15:26Z	m1-zero-alloc-determinism-invariant	run	no-commit	cfdbc9acf05283cd	exit 0, 2.8 s	holds
+2026-12-28T13:15:29Z	m1-zero-alloc-determinism-invariant	sync	no-commit	cfdbc9acf05283cd	Iteration 2 M4 remediation verified green after combat_ai_tests.blood rename, Like Like engulfment/contact/anti-softlock fix, EnemyBoomerang deflection, Book+Rod water/bush/grace fix, live scroll BossRoar SFX, Gleeok single-kill/drop-race fix, and 24/24 red proof refresh	holds
+2026-12-28T13:15:29Z	m1-scroll-death-liveness	run	no-commit	289f7d7229f72aed	exit 0, 8.5 s	holds
+2026-12-28T13:15:38Z	m1-scroll-death-liveness	sync	no-commit	289f7d7229f72aed	Iteration 2 M4 remediation verified green after combat_ai_tests.blood rename, Like Like engulfment/contact/anti-softlock fix, EnemyBoomerang deflection, Book+Rod water/bush/grace fix, live scroll BossRoar SFX, Gleeok single-kill/drop-race fix, and 24/24 red proof refresh	holds
+2026-12-28T13:15:38Z	m2-overworld-puzzle-transitions	run	no-commit	d418f0aab38d783b	exit 0, 2.5 s	holds
+2026-12-28T13:15:41Z	m2-overworld-puzzle-transitions	sync	no-commit	d418f0aab38d783b	Iteration 2 M4 remediation verified green after combat_ai_tests.blood rename, Like Like engulfment/contact/anti-softlock fix, EnemyBoomerang deflection, Book+Rod water/bush/grace fix, live scroll BossRoar SFX, Gleeok single-kill/drop-race fix, and 24/24 red proof refresh	holds
+2026-12-28T13:15:41Z	m3-dungeon-graph-state	run	no-commit	3221dfe6f2567582	exit 0, 1.9 s	holds
+2026-12-28T13:15:43Z	m3-dungeon-graph-state	sync	no-commit	3221dfe6f2567582	Iteration 2 M4 remediation verified green after combat_ai_tests.blood rename, Like Like engulfment/contact/anti-softlock fix, EnemyBoomerang deflection, Book+Rod water/bush/grace fix, live scroll BossRoar SFX, Gleeok single-kill/drop-race fix, and 24/24 red proof refresh	holds
+2026-12-28T13:15:43Z	m3-doors-puzzles-transitions	run	no-commit	a66add1a98b2498c	exit 0, 2.9 s	holds
+2026-12-28T13:15:47Z	m3-doors-puzzles-transitions	sync	no-commit	a66add1a98b2498c	Iteration 2 M4 remediation verified green after combat_ai_tests.blood rename, Like Like engulfment/contact/anti-softlock fix, EnemyBoomerang deflection, Book+Rod water/bush/grace fix, live scroll BossRoar SFX, Gleeok single-kill/drop-race fix, and 24/24 red proof refresh	holds
+2026-12-28T13:15:47Z	m3-l9-gate-keys-precondition	run	no-commit	301d0a7d4fce9f25	exit 0, 1.2 s	holds
+2026-12-28T13:15:48Z	m3-l9-gate-keys-precondition	sync	no-commit	301d0a7d4fce9f25	Iteration 2 M4 remediation verified green after combat_ai_tests.blood rename, Like Like engulfment/contact/anti-softlock fix, EnemyBoomerang deflection, Book+Rod water/bush/grace fix, live scroll BossRoar SFX, Gleeok single-kill/drop-race fix, and 24/24 red proof refresh	holds
+2026-12-28T13:15:48Z	m3-dungeon-sram-postcondition	run	no-commit	f7b8bf9730591561	exit 0, 2.6 s	holds
+2026-12-28T13:15:51Z	m3-dungeon-sram-postcondition	sync	no-commit	f7b8bf9730591561	Iteration 2 M4 remediation verified green after combat_ai_tests.blood rename, Like Like engulfment/contact/anti-softlock fix, EnemyBoomerang deflection, Book+Rod water/bush/grace fix, live scroll BossRoar SFX, Gleeok single-kill/drop-race fix, and 24/24 red proof refresh	holds
+2026-12-28T13:15:52Z	m3-dungeon-zero-alloc-visual-invariant	run	no-commit	1c920eef76585114	exit 0, 3.3 s	holds
+2026-12-28T13:15:55Z	m3-dungeon-zero-alloc-visual-invariant	sync	no-commit	1c920eef76585114	Iteration 2 M4 remediation verified green after combat_ai_tests.blood rename, Like Like engulfment/contact/anti-softlock fix, EnemyBoomerang deflection, Book+Rod water/bush/grace fix, live scroll BossRoar SFX, Gleeok single-kill/drop-race fix, and 24/24 red proof refresh	holds
+2026-12-28T13:15:55Z	m3-entry-exit-continue-liveness	run	no-commit	4bb591fa2dad7cca	exit 0, 1.3 s	holds
+2026-12-28T13:15:57Z	m3-entry-exit-continue-liveness	sync	no-commit	4bb591fa2dad7cca	Iteration 2 M4 remediation verified green after combat_ai_tests.blood rename, Like Like engulfment/contact/anti-softlock fix, EnemyBoomerang deflection, Book+Rod water/bush/grace fix, live scroll BossRoar SFX, Gleeok single-kill/drop-race fix, and 24/24 red proof refresh	holds
+2026-12-28T13:15:57Z	m4-combat-tables-bestiary-state	run	no-commit	e0f933f8870b774f	exit 0, 2.2 s	holds
+2026-12-28T13:15:59Z	m4-combat-tables-bestiary-state	sync	no-commit	e0f933f8870b774f	Iteration 2 M4 remediation verified green after combat_ai_tests.blood rename, Like Like engulfment/contact/anti-softlock fix, EnemyBoomerang deflection, Book+Rod water/bush/grace fix, live scroll BossRoar SFX, Gleeok single-kill/drop-race fix, and 24/24 red proof refresh	holds
+2026-12-28T13:16:00Z	m4-weapons-shield-ai-transitions	run	no-commit	ef26f654f96c7bc6	exit 0, 3.4 s	holds
+2026-12-28T13:16:03Z	m4-weapons-shield-ai-transitions	sync	no-commit	ef26f654f96c7bc6	Iteration 2 M4 remediation verified green after combat_ai_tests.blood rename, Like Like engulfment/contact/anti-softlock fix, EnemyBoomerang deflection, Book+Rod water/bush/grace fix, live scroll BossRoar SFX, Gleeok single-kill/drop-race fix, and 24/24 red proof refresh	holds
+2026-12-28T13:16:03Z	m4-boss-weakness-precondition	run	no-commit	8d469930713a2909	exit 0, 1.8 s	holds
+2026-12-28T13:16:05Z	m4-boss-weakness-precondition	sync	no-commit	8d469930713a2909	Iteration 2 M4 remediation verified green after combat_ai_tests.blood rename, Like Like engulfment/contact/anti-softlock fix, EnemyBoomerang deflection, Book+Rod water/bush/grace fix, live scroll BossRoar SFX, Gleeok single-kill/drop-race fix, and 24/24 red proof refresh	holds
+2026-12-28T13:16:06Z	m4-drops-21f-puff-postcondition	run	no-commit	fb6e8aa4a0bc7fb8	exit 0, 1.1 s	holds
+2026-12-28T13:16:07Z	m4-drops-21f-puff-postcondition	sync	no-commit	fb6e8aa4a0bc7fb8	Iteration 2 M4 remediation verified green after combat_ai_tests.blood rename, Like Like engulfment/contact/anti-softlock fix, EnemyBoomerang deflection, Book+Rod water/bush/grace fix, live scroll BossRoar SFX, Gleeok single-kill/drop-race fix, and 24/24 red proof refresh	holds
+2026-12-28T13:16:07Z	m4-combat-zero-alloc-determinism-invariant	run	no-commit	909e1e3a16458a6e	exit 0, 2.9 s	holds
+2026-12-28T13:16:10Z	m4-combat-zero-alloc-determinism-invariant	sync	no-commit	909e1e3a16458a6e	Iteration 2 M4 remediation verified green after combat_ai_tests.blood rename, Like Like engulfment/contact/anti-softlock fix, EnemyBoomerang deflection, Book+Rod water/bush/grace fix, live scroll BossRoar SFX, Gleeok single-kill/drop-race fix, and 24/24 red proof refresh	holds
+2026-12-28T13:16:11Z	m4-ganon-zelda-ending-liveness	run	no-commit	24cd9afb836b8734	exit 0, 1.4 s	holds
+2026-12-28T13:16:12Z	m4-ganon-zelda-ending-liveness	sync	no-commit	24cd9afb836b8734	Iteration 2 M4 remediation verified green after combat_ai_tests.blood rename, Like Like engulfment/contact/anti-softlock fix, EnemyBoomerang deflection, Book+Rod water/bush/grace fix, live scroll BossRoar SFX, Gleeok single-kill/drop-race fix, and 24/24 red proof refresh	holds
+2026-12-28T13:51:26Z	m1-core-state	run	no-commit	a533be624deeff06	exit 0, 2.3 s	holds
+2026-12-28T13:51:29Z	m1-core-state	sync	no-commit	a533be624deeff06	M4 Iter 3 surgical general-invariant fixes (PROJ_PAD_SPAWN_OVERLAP, EnemyBoomerang pre-turnaround shield check, apply_player_damage Like Like engulfment invariants, Book+Rod 12x12 half-tile bush probe) verified green	holds
+2026-12-28T13:51:29Z	m1-player-movement-postcondition	run	no-commit	204c2e13ad4cb874	exit 0, 6.2 s	holds
+2026-12-28T13:51:36Z	m1-player-movement-postcondition	sync	no-commit	204c2e13ad4cb874	M4 Iter 3 surgical general-invariant fixes (PROJ_PAD_SPAWN_OVERLAP, EnemyBoomerang pre-turnaround shield check, apply_player_damage Like Like engulfment invariants, Book+Rod 12x12 half-tile bush probe) verified green	holds
+2026-12-28T13:51:37Z	m1-zero-alloc-determinism-invariant	run	no-commit	efe1106570a51fd0	exit 0, 8 s	holds
+2026-12-28T13:51:45Z	m1-zero-alloc-determinism-invariant	sync	no-commit	efe1106570a51fd0	M4 Iter 3 surgical general-invariant fixes (PROJ_PAD_SPAWN_OVERLAP, EnemyBoomerang pre-turnaround shield check, apply_player_damage Like Like engulfment invariants, Book+Rod 12x12 half-tile bush probe) verified green	holds
+2026-12-28T13:51:46Z	m1-scroll-death-liveness	run	no-commit	2d04f057d30b75ca	exit 0, 16.8 s	holds
+2026-12-28T13:52:03Z	m1-scroll-death-liveness	sync	no-commit	2d04f057d30b75ca	M4 Iter 3 surgical general-invariant fixes (PROJ_PAD_SPAWN_OVERLAP, EnemyBoomerang pre-turnaround shield check, apply_player_damage Like Like engulfment invariants, Book+Rod 12x12 half-tile bush probe) verified green	holds
+2026-12-28T13:52:03Z	m2-overworld-puzzle-transitions	run	no-commit	d6e58aa28d42df27	exit 0, 4.2 s	holds
+2026-12-28T13:52:08Z	m2-overworld-puzzle-transitions	sync	no-commit	d6e58aa28d42df27	M4 Iter 3 surgical general-invariant fixes (PROJ_PAD_SPAWN_OVERLAP, EnemyBoomerang pre-turnaround shield check, apply_player_damage Like Like engulfment invariants, Book+Rod 12x12 half-tile bush probe) verified green	holds
+2026-12-28T13:52:08Z	m3-dungeon-graph-state	run	no-commit	87597a66e03a2568	exit 0, 2.3 s	holds
+2026-12-28T13:52:11Z	m3-dungeon-graph-state	sync	no-commit	87597a66e03a2568	M4 Iter 3 surgical general-invariant fixes (PROJ_PAD_SPAWN_OVERLAP, EnemyBoomerang pre-turnaround shield check, apply_player_damage Like Like engulfment invariants, Book+Rod 12x12 half-tile bush probe) verified green	holds
+2026-12-28T13:52:11Z	m3-doors-puzzles-transitions	run	no-commit	ac8b3762509b74db	exit 0, 3.8 s	holds
+2026-12-28T13:52:15Z	m3-doors-puzzles-transitions	sync	no-commit	ac8b3762509b74db	M4 Iter 3 surgical general-invariant fixes (PROJ_PAD_SPAWN_OVERLAP, EnemyBoomerang pre-turnaround shield check, apply_player_damage Like Like engulfment invariants, Book+Rod 12x12 half-tile bush probe) verified green	holds
+2026-12-28T13:52:16Z	m4-combat-tables-bestiary-state	run	no-commit	c9607714501b0559	exit 0, 4 s	holds
+2026-12-28T13:52:20Z	m4-combat-tables-bestiary-state	sync	no-commit	c9607714501b0559	M4 Iter 3 surgical general-invariant fixes (PROJ_PAD_SPAWN_OVERLAP, EnemyBoomerang pre-turnaround shield check, apply_player_damage Like Like engulfment invariants, Book+Rod 12x12 half-tile bush probe) verified green	holds
+2026-12-28T13:52:20Z	m4-weapons-shield-ai-transitions	run	no-commit	0a8bd27b29b8a25c	exit 0, 6.3 s	holds
+2026-12-28T13:52:27Z	m4-weapons-shield-ai-transitions	sync	no-commit	0a8bd27b29b8a25c	M4 Iter 3 surgical general-invariant fixes (PROJ_PAD_SPAWN_OVERLAP, EnemyBoomerang pre-turnaround shield check, apply_player_damage Like Like engulfment invariants, Book+Rod 12x12 half-tile bush probe) verified green	holds
+2026-12-28T13:52:28Z	m4-boss-weakness-precondition	run	no-commit	6c543d542bae882f	exit 0, 4.3 s	holds
+2026-12-28T13:52:32Z	m4-boss-weakness-precondition	sync	no-commit	6c543d542bae882f	M4 Iter 3 surgical general-invariant fixes (PROJ_PAD_SPAWN_OVERLAP, EnemyBoomerang pre-turnaround shield check, apply_player_damage Like Like engulfment invariants, Book+Rod 12x12 half-tile bush probe) verified green	holds
+2026-12-28T13:52:33Z	m4-drops-21f-puff-postcondition	run	no-commit	8557a1e571bad009	exit 0, 1.6 s	holds
+2026-12-28T13:52:35Z	m4-drops-21f-puff-postcondition	sync	no-commit	8557a1e571bad009	M4 Iter 3 surgical general-invariant fixes (PROJ_PAD_SPAWN_OVERLAP, EnemyBoomerang pre-turnaround shield check, apply_player_damage Like Like engulfment invariants, Book+Rod 12x12 half-tile bush probe) verified green	holds
+2026-12-28T13:52:35Z	m4-combat-zero-alloc-determinism-invariant	run	no-commit	4b9185c5952c1ce0	exit 0, 6.5 s	holds
+2026-12-28T13:52:42Z	m4-combat-zero-alloc-determinism-invariant	sync	no-commit	4b9185c5952c1ce0	M4 Iter 3 surgical general-invariant fixes (PROJ_PAD_SPAWN_OVERLAP, EnemyBoomerang pre-turnaround shield check, apply_player_damage Like Like engulfment invariants, Book+Rod 12x12 half-tile bush probe) verified green	holds
+2026-12-28T15:07:09Z	m5-state	add	no-commit	c3244caefe208b2c	All 54 unique NTSC 2C02 master RGB entries (zero $0D, zero duplicates), 4 BG + 4 Sprite sub-palettes, compact <4 KiB .rodata CHR font/tile/sprite banks, 60-note NTSC period LUT, 16 NTSC noise periods, 4 pulse duties, 32-step triangle LUT, and M5 Copy structs <=64B (GameState <1024B) remain valid	unchecked
+2026-12-28T15:07:09Z	m5-transition	add	no-commit	59b9a50711be7cfb	All 4 NTSC 2A03 channels (Pulse 1 one's-comp vs Pulse 2 two's-comp sweep, 4 duties, 240Hz envelopes, 32-step Triangle, 15-bit LFSR Mode 0 32767-step & Mode 1 93-step, exact 1789773/48000 clock), SP0 dynamic Ring swap across Link/OldMan/Merchant/Zelda, monotonic Cave typewriter, Subscreen passives/Triforce, and Gohma/Ganon/i-frame telegraphs transition faithfully	unchecked
+2026-12-28T15:07:10Z	m5-precondition	add	no-commit	59b9a50711be7cfb	Pulse mutes when period <8 or sweep target >0x7FF, Triangle mutes ultrasonic period <2 with halted step, Noise LFSR recovers zero-lock (0->1), nonlinear 2A03 DAC & NaN/Inf filter guard return finite safe output, 7-tier SFX priority prevents low-priority stomping of SecretChime/BossRoar/LinkDeath, and short RGBA/PCM slices return 0 safely	unchecked
+2026-12-28T15:07:10Z	m5-postcondition	add	no-commit	28eee5718a568cec	90Hz HP removes DC offset within 1 frame, 14kHz Bilinear LP zeros Nyquist, all 12 clean-room 4-channel tracks produce distinct DC-centered audible PCM inside [-0.95, 0.95], all 30 active SfxId cues emit immediate frame-0 transients, and all 17 GameModes + 6 Biomes + 9 Dungeons + Dark rooms render opaque 54-color 2C02 frames strictly <=25 simultaneous colors/frame	unchecked
+2026-12-28T15:07:10Z	m5-invariant	add	no-commit	a1cf758e70b76205	Full 54-color 2C02 PPU rendering and 4-channel 48kHz 2A03 audio synthesis execute with strictly 0 heap allocations (@budget max_heap_allocs: 0), bit-exact 2-instance determinism (RGBA, PCM, telemetry, SRAM), <=25 colors/frame 2C02 purity, and zero-import 22-export freestanding web/zelda.wasm build + live M1-M5 smoke	unchecked
+2026-12-28T15:07:10Z	m5-liveness	add	no-commit	6436d23cd14068b8	All one-shot music fanfares (RecorderMelody 54f in Overworld & Dungeon, GanonFanfare 72f, RescueFanfare 120f) and all 30 active SfxId preemptions terminate in exact bounded frames and seamlessly shadow-restore in-phase BGM without stuck channels, and SelectFreeze pause mutes BGM cleanly then resumes on unpause	unchecked
+2026-12-28T15:07:46Z	m5-state	run	no-commit	c3244caefe208b2c	exit 0, 0.7 s	holds
+2026-12-28T15:07:47Z	m5-transition	run	no-commit	59b9a50711be7cfb	exit 0, 1.2 s	holds
+2026-12-28T15:07:49Z	m5-precondition	run	no-commit	59b9a50711be7cfb	exit 0, 0.8 s	holds
+2026-12-28T15:07:50Z	m5-postcondition	run	no-commit	28eee5718a568cec	exit 0, 1.2 s	holds
+2026-12-28T15:07:51Z	m5-invariant	run	no-commit	a1cf758e70b76205	exit 0, 2.1 s	holds
+2026-12-28T15:07:54Z	m5-liveness	run	no-commit	6436d23cd14068b8	exit 0, 1.5 s	holds
+2026-12-28T15:07:55Z	m1-core-state	run	no-commit	e9e68ddcfbe139c4	exit 0, 2.3 s	holds
+2026-12-28T15:07:58Z	m1-core-state	sync	no-commit	e9e68ddcfbe139c4	M5 PPU/APU modularization and compact <=64B APU structs added to constants/types/game; re-verified green with BLOOD_NO_VERDICT_CACHE=1	holds
+2026-12-28T15:07:58Z	m1-zero-alloc-determinism-invariant	run	no-commit	bc6764879eac982c	exit 0, 3.2 s	holds
+2026-12-28T15:08:02Z	m1-zero-alloc-determinism-invariant	sync	no-commit	bc6764879eac982c	M5 PPU/APU modularization and compact <=64B APU structs added to constants/types/game; re-verified green with BLOOD_NO_VERDICT_CACHE=1	holds
+2026-12-28T15:08:02Z	m2-overworld-grid-state	run	no-commit	36f61cc062b3e629	exit 0, 1.4 s	holds
+2026-12-28T15:08:04Z	m2-overworld-grid-state	sync	no-commit	36f61cc062b3e629	M5 PPU/APU modularization and compact <=64B APU structs added to constants/types/game; re-verified green with BLOOD_NO_VERDICT_CACHE=1	holds
+2026-12-28T15:08:04Z	m2-economy-zero-alloc-invariant	run	no-commit	e723442f72511c3e	exit 0, 3.7 s	holds
+2026-12-28T15:08:08Z	m2-economy-zero-alloc-invariant	sync	no-commit	e723442f72511c3e	M5 PPU/APU modularization and compact <=64B APU structs added to constants/types/game; re-verified green with BLOOD_NO_VERDICT_CACHE=1	holds
+2026-12-28T15:08:08Z	m3-dungeon-graph-state	run	no-commit	c94b49c8fb5ca3af	exit 0, 1.9 s	holds
+2026-12-28T15:08:10Z	m3-dungeon-graph-state	sync	no-commit	c94b49c8fb5ca3af	M5 PPU/APU modularization and compact <=64B APU structs added to constants/types/game; re-verified green with BLOOD_NO_VERDICT_CACHE=1	holds
+2026-12-28T15:08:10Z	m3-dungeon-zero-alloc-visual-invariant	run	no-commit	bbb9fe9ba533214c	exit 0, 4 s	holds
+2026-12-28T15:08:15Z	m3-dungeon-zero-alloc-visual-invariant	sync	no-commit	bbb9fe9ba533214c	M5 PPU/APU modularization and compact <=64B APU structs added to constants/types/game; re-verified green with BLOOD_NO_VERDICT_CACHE=1	holds
+2026-12-28T15:08:15Z	m4-combat-tables-bestiary-state	run	no-commit	90dc437972fbaaf5	exit 0, 2.5 s	holds
+2026-12-28T15:08:17Z	m4-combat-tables-bestiary-state	sync	no-commit	90dc437972fbaaf5	M5 PPU/APU modularization and compact <=64B APU structs added to constants/types/game; re-verified green with BLOOD_NO_VERDICT_CACHE=1	holds
+2026-12-28T15:08:18Z	m4-combat-zero-alloc-determinism-invariant	run	no-commit	e165b9f3ac277998	exit 0, 3.9 s	holds
+2026-12-28T15:08:22Z	m4-combat-zero-alloc-determinism-invariant	sync	no-commit	e165b9f3ac277998	M5 PPU/APU modularization and compact <=64B APU structs added to constants/types/game; re-verified green with BLOOD_NO_VERDICT_CACHE=1	holds
+2026-12-28T15:44:28Z	m1-core-state	run	no-commit	65daf11a8d72578c	exit 0, 1.9 s	holds
+2026-12-28T15:44:30Z	m1-core-state	sync	no-commit	65daf11a8d72578c	M5 Iter 2: tri_step=15u8 default in ApuTriangleState and outgoing dark-room bit saved in g.scroll.pad (0 struct growth, 0 gameplay change); re-verified green	holds
+2026-12-28T15:44:30Z	m1-player-movement-postcondition	run	no-commit	12306a9d319ecd4d	exit 0, 2.7 s	holds
+2026-12-28T15:44:33Z	m1-player-movement-postcondition	sync	no-commit	12306a9d319ecd4d	M5 Iter 2: tri_step=15u8 default in ApuTriangleState and outgoing dark-room bit saved in g.scroll.pad (0 struct growth, 0 gameplay change); re-verified green	holds
+2026-12-28T15:44:33Z	m1-zero-alloc-determinism-invariant	run	no-commit	0c2625e3251f1c4a	exit 0, 3.7 s	holds
+2026-12-28T15:44:37Z	m1-zero-alloc-determinism-invariant	sync	no-commit	0c2625e3251f1c4a	M5 Iter 2: tri_step=15u8 default in ApuTriangleState and outgoing dark-room bit saved in g.scroll.pad (0 struct growth, 0 gameplay change); re-verified green	holds
+2026-12-28T15:44:37Z	m1-scroll-death-liveness	run	no-commit	cd7fff389442427e	exit 0, 9.3 s	holds
+2026-12-28T15:44:47Z	m1-scroll-death-liveness	sync	no-commit	cd7fff389442427e	M5 Iter 2: tri_step=15u8 default in ApuTriangleState and outgoing dark-room bit saved in g.scroll.pad (0 struct growth, 0 gameplay change); re-verified green	holds
+2026-12-28T15:44:47Z	m2-overworld-grid-state	run	no-commit	ce9b0b9244a13d0e	exit 0, 1.6 s	holds
+2026-12-28T15:44:49Z	m2-overworld-grid-state	sync	no-commit	ce9b0b9244a13d0e	M5 Iter 2: tri_step=15u8 default in ApuTriangleState and outgoing dark-room bit saved in g.scroll.pad (0 struct growth, 0 gameplay change); re-verified green	holds
+2026-12-28T15:44:49Z	m2-overworld-puzzle-transitions	run	no-commit	495401bb00391a41	exit 0, 3.1 s	holds
+2026-12-28T15:44:52Z	m2-overworld-puzzle-transitions	sync	no-commit	495401bb00391a41	M5 Iter 2: tri_step=15u8 default in ApuTriangleState and outgoing dark-room bit saved in g.scroll.pad (0 struct growth, 0 gameplay change); re-verified green	holds
+2026-12-28T15:44:53Z	m3-dungeon-graph-state	run	no-commit	d4822b3208a8c31f	exit 0, 2.1 s	holds
+2026-12-28T15:44:55Z	m3-dungeon-graph-state	sync	no-commit	d4822b3208a8c31f	M5 Iter 2: tri_step=15u8 default in ApuTriangleState and outgoing dark-room bit saved in g.scroll.pad (0 struct growth, 0 gameplay change); re-verified green	holds
+2026-12-28T15:44:55Z	m3-doors-puzzles-transitions	run	no-commit	0bd776b5429c5478	exit 0, 4.6 s	holds
+2026-12-28T15:45:00Z	m3-doors-puzzles-transitions	sync	no-commit	0bd776b5429c5478	M5 Iter 2: tri_step=15u8 default in ApuTriangleState and outgoing dark-room bit saved in g.scroll.pad (0 struct growth, 0 gameplay change); re-verified green	holds
+2026-12-28T15:45:00Z	m4-combat-tables-bestiary-state	run	no-commit	95dafb76729de721	exit 0, 2.8 s	holds
+2026-12-28T15:45:03Z	m4-combat-tables-bestiary-state	sync	no-commit	95dafb76729de721	M5 Iter 2: tri_step=15u8 default in ApuTriangleState and outgoing dark-room bit saved in g.scroll.pad (0 struct growth, 0 gameplay change); re-verified green	holds
+2026-12-28T15:45:04Z	m4-drops-21f-puff-postcondition	run	no-commit	0393f0ce5b1af94c	exit 0, 1.3 s	holds
+2026-12-28T15:45:05Z	m4-drops-21f-puff-postcondition	sync	no-commit	0393f0ce5b1af94c	M5 Iter 2: tri_step=15u8 default in ApuTriangleState and outgoing dark-room bit saved in g.scroll.pad (0 struct growth, 0 gameplay change); re-verified green	holds
+2026-12-28T15:45:05Z	m5-state	run	no-commit	46cf0da9c3ccf87f	exit 0, 0.9 s	holds
+2026-12-28T15:45:06Z	m5-state	sync	no-commit	46cf0da9c3ccf87f	M5 Iter 2: all 12 remediation items applied (full-black cave doorway, 4f decaying Pause SFX, 12-track loop sync, dark-room scroll/dying mask, LinkDeath sweep negate, zero-pop Tri hold, fanfare SecretChime protection & pause timer freeze, 8 enemy hit-flash + transparent StoneStatue, zero dead palettes, 16-heart FileSelect, Title Triforce center, single-palette scroll) + refreshed red proofs	holds
+2026-12-28T15:45:07Z	m5-transition	run	no-commit	dc10929aef5e8558	exit 0, 1.3 s	holds
+2026-12-28T15:45:08Z	m5-transition	sync	no-commit	dc10929aef5e8558	M5 Iter 2: all 12 remediation items applied (full-black cave doorway, 4f decaying Pause SFX, 12-track loop sync, dark-room scroll/dying mask, LinkDeath sweep negate, zero-pop Tri hold, fanfare SecretChime protection & pause timer freeze, 8 enemy hit-flash + transparent StoneStatue, zero dead palettes, 16-heart FileSelect, Title Triforce center, single-palette scroll) + refreshed red proofs	holds
+2026-12-28T15:45:08Z	m5-precondition	run	no-commit	dc10929aef5e8558	exit 0, 1 s	holds
+2026-12-28T15:45:10Z	m5-precondition	sync	no-commit	dc10929aef5e8558	M5 Iter 2: all 12 remediation items applied (full-black cave doorway, 4f decaying Pause SFX, 12-track loop sync, dark-room scroll/dying mask, LinkDeath sweep negate, zero-pop Tri hold, fanfare SecretChime protection & pause timer freeze, 8 enemy hit-flash + transparent StoneStatue, zero dead palettes, 16-heart FileSelect, Title Triforce center, single-palette scroll) + refreshed red proofs	holds
+2026-12-28T15:45:10Z	m5-postcondition	run	no-commit	fe9d856f5a7ce539	exit 0, 1.3 s	holds
+2026-12-28T15:45:12Z	m5-postcondition	sync	no-commit	fe9d856f5a7ce539	M5 Iter 2: all 12 remediation items applied (full-black cave doorway, 4f decaying Pause SFX, 12-track loop sync, dark-room scroll/dying mask, LinkDeath sweep negate, zero-pop Tri hold, fanfare SecretChime protection & pause timer freeze, 8 enemy hit-flash + transparent StoneStatue, zero dead palettes, 16-heart FileSelect, Title Triforce center, single-palette scroll) + refreshed red proofs	holds
+2026-12-28T15:45:12Z	m5-invariant	run	no-commit	135c319966f4bf28	exit 0, 2.1 s	holds
+2026-12-28T15:45:14Z	m5-invariant	sync	no-commit	135c319966f4bf28	M5 Iter 2: all 12 remediation items applied (full-black cave doorway, 4f decaying Pause SFX, 12-track loop sync, dark-room scroll/dying mask, LinkDeath sweep negate, zero-pop Tri hold, fanfare SecretChime protection & pause timer freeze, 8 enemy hit-flash + transparent StoneStatue, zero dead palettes, 16-heart FileSelect, Title Triforce center, single-palette scroll) + refreshed red proofs	holds
+2026-12-28T15:45:14Z	m5-liveness	run	no-commit	e35018cdfb3b2444	exit 0, 1.4 s	holds
+2026-12-28T15:45:16Z	m5-liveness	sync	no-commit	e35018cdfb3b2444	M5 Iter 2: all 12 remediation items applied (full-black cave doorway, 4f decaying Pause SFX, 12-track loop sync, dark-room scroll/dying mask, LinkDeath sweep negate, zero-pop Tri hold, fanfare SecretChime protection & pause timer freeze, 8 enemy hit-flash + transparent StoneStatue, zero dead palettes, 16-heart FileSelect, Title Triforce center, single-palette scroll) + refreshed red proofs	holds
+2026-12-29T15:06:05Z	m1-core-state	run	no-commit	4519773115283996	exit 0, 18.6 s	holds
+2026-12-29T15:06:24Z	m1-flow-transitions	run	no-commit	2ec4d403a668c12d	exit 0, 8.3 s	holds
+2026-12-29T15:06:32Z	m1-input-sram-precondition	run	no-commit	5c2edb7763e05e76	exit 0, 12.5 s	holds
+2026-12-29T15:06:44Z	m1-player-movement-postcondition	run	no-commit	12306a9d319ecd4d	exit 0, 15 s	holds
+2026-12-29T15:06:59Z	m1-zero-alloc-determinism-invariant	run	no-commit	74998043b5f2bf82	exit 0, 16.7 s	holds
+2026-12-29T15:07:16Z	m1-scroll-death-liveness	run	no-commit	e8a28444da334404	exit 0, 43.1 s	holds
+2026-12-29T15:07:59Z	m2-overworld-grid-state	run	no-commit	811b337db17efce5	exit 0, 7.2 s	holds
+2026-12-29T15:08:06Z	m2-overworld-puzzle-transitions	run	no-commit	fef50feada908a2c	exit 0, 13.9 s	holds
+2026-12-29T15:08:20Z	m2-cave-gate-precondition	run	no-commit	61e46ec25377933f	exit 0, 15.7 s	holds
+2026-12-29T15:08:36Z	m2-secret-choice-persistence-postcondition	run	no-commit	9c62afa5be72773a	exit 0, 22.9 s	holds
+2026-12-29T15:08:59Z	m2-economy-zero-alloc-invariant	run	no-commit	c82347ed836e2690	exit 0, 19.1 s	holds
+2026-12-29T15:09:18Z	m2-rupee-tick-cave-exit-liveness	run	no-commit	2139b6022a1cfa78	exit 0, 5.8 s	holds
+2026-12-29T15:09:24Z	m3-dungeon-graph-state	run	no-commit	5f3fb3799e7db95c	exit 0, 9.1 s	holds
+2026-12-29T15:09:33Z	m3-doors-puzzles-transitions	run	no-commit	3f912e065ae02426	exit 0, 20.2 s	holds
+2026-12-29T15:09:53Z	m3-l9-gate-keys-precondition	run	no-commit	3c7b2e205073f13e	exit 0, 5.2 s	holds
+2026-12-29T15:09:58Z	m3-dungeon-sram-postcondition	run	no-commit	f98ef2572c44b347	exit 0, 11.8 s	holds
+2026-12-29T15:10:10Z	m3-dungeon-zero-alloc-visual-invariant	run	no-commit	9f0187789cde4df8	exit 0, 17.2 s	holds
+2026-12-29T15:10:27Z	m3-entry-exit-continue-liveness	run	no-commit	cd417d5819245363	exit 0, 5.6 s	holds
+2026-12-29T15:10:33Z	m4-combat-tables-bestiary-state	run	no-commit	55221c4373848d87	exit 0, 11.6 s	holds
+2026-12-29T15:10:44Z	m4-weapons-shield-ai-transitions	run	no-commit	37644146b3985f4b	exit 0, 18.8 s	holds
+2026-12-29T15:11:03Z	m4-boss-weakness-precondition	run	no-commit	2f29cba72ac64c8e	exit 0, 10.5 s	holds
+2026-12-29T15:11:14Z	m4-drops-21f-puff-postcondition	run	no-commit	e36bcd5c2442acb4	exit 0, 7.2 s	holds
+2026-12-29T15:11:21Z	m4-combat-zero-alloc-determinism-invariant	run	no-commit	99bff79169767f18	exit 0, 16.7 s	holds
+2026-12-29T15:11:38Z	m4-ganon-zelda-ending-liveness	run	no-commit	f65f89c19ad55f66	exit 0, 6.1 s	holds
+2026-12-29T15:11:44Z	m5-state	run	no-commit	218bfe745d7a8347	exit 0, 4 s	holds
+2026-12-29T15:11:48Z	m5-transition	run	no-commit	a05ad803cc47a3d7	exit 0, 5.5 s	holds
+2026-12-29T15:11:53Z	m5-precondition	run	no-commit	a05ad803cc47a3d7	exit 0, 4 s	holds
+2026-12-29T15:11:57Z	m5-postcondition	run	no-commit	ff915c59685a0202	exit 0, 6.7 s	holds
+2026-12-29T15:12:04Z	m5-invariant	run	no-commit	3b1f5f76038d0d50	exit 0, 9.8 s	holds
+2026-12-29T15:12:14Z	m5-liveness	run	no-commit	e35018cdfb3b2444	exit 0, 6.4 s	holds
+2026-12-29T15:12:20Z	m6-dom-pwa-state	run	no-commit	ed22c4273288a95d	exit 0, 4.2 s	holds
+2026-12-29T15:12:24Z	m6-input-audio-transitions	run	no-commit	3e097781884ddba9	exit 0, 14.5 s	holds
+2026-12-29T15:12:39Z	m6-sram-wasm-precondition	run	no-commit	faa51ece1e161ed6	exit 0, 0.5 s	holds
+2026-12-29T15:12:39Z	m6-persistence-roundtrip-postcondition	run	no-commit	36f26543d3cc7cb4	exit 0, 11.3 s	holds
+2026-12-29T15:12:51Z	m6-responsive-promotion-invariant	run	no-commit	f52cb677bf1ebb00	exit 0, 21.4 s	holds
+2026-12-29T15:13:12Z	m6-lifecycle-offline-liveness	run	no-commit	181acb882dbe30f0	exit 0, 9 s	holds
+2026-12-29T15:13:41Z	m1-core-state	sync	no-commit	4519773115283996	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:13:42Z	m1-flow-transitions	sync	no-commit	2ec4d403a668c12d	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:13:43Z	m1-input-sram-precondition	sync	no-commit	5c2edb7763e05e76	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:13:44Z	m1-zero-alloc-determinism-invariant	sync	no-commit	74998043b5f2bf82	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:13:45Z	m1-scroll-death-liveness	sync	no-commit	e8a28444da334404	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:13:46Z	m2-overworld-grid-state	sync	no-commit	811b337db17efce5	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:13:47Z	m2-overworld-puzzle-transitions	sync	no-commit	fef50feada908a2c	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:13:47Z	m2-cave-gate-precondition	sync	no-commit	61e46ec25377933f	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:13:48Z	m2-secret-choice-persistence-postcondition	sync	no-commit	9c62afa5be72773a	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:13:49Z	m2-economy-zero-alloc-invariant	sync	no-commit	c82347ed836e2690	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:13:50Z	m2-rupee-tick-cave-exit-liveness	sync	no-commit	2139b6022a1cfa78	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:13:51Z	m3-dungeon-graph-state	sync	no-commit	5f3fb3799e7db95c	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:13:52Z	m3-doors-puzzles-transitions	sync	no-commit	3f912e065ae02426	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:13:53Z	m3-l9-gate-keys-precondition	sync	no-commit	3c7b2e205073f13e	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:13:54Z	m3-dungeon-sram-postcondition	sync	no-commit	f98ef2572c44b347	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:13:55Z	m3-dungeon-zero-alloc-visual-invariant	sync	no-commit	9f0187789cde4df8	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:13:56Z	m3-entry-exit-continue-liveness	sync	no-commit	cd417d5819245363	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:13:57Z	m4-combat-tables-bestiary-state	sync	no-commit	55221c4373848d87	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:13:58Z	m4-weapons-shield-ai-transitions	sync	no-commit	37644146b3985f4b	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:13:59Z	m4-boss-weakness-precondition	sync	no-commit	2f29cba72ac64c8e	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:13:59Z	m4-drops-21f-puff-postcondition	sync	no-commit	e36bcd5c2442acb4	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:14:00Z	m4-combat-zero-alloc-determinism-invariant	sync	no-commit	99bff79169767f18	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:14:01Z	m4-ganon-zelda-ending-liveness	sync	no-commit	f65f89c19ad55f66	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:14:02Z	m5-state	sync	no-commit	218bfe745d7a8347	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:14:02Z	m5-transition	sync	no-commit	a05ad803cc47a3d7	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:14:04Z	m5-precondition	sync	no-commit	a05ad803cc47a3d7	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:14:04Z	m5-postcondition	sync	no-commit	ff915c59685a0202	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:14:05Z	m5-invariant	sync	no-commit	3b1f5f76038d0d50	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:14:06Z	m6-input-audio-transitions	sync	no-commit	3e097781884ddba9	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:14:07Z	m6-sram-wasm-precondition	sync	no-commit	faa51ece1e161ed6	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:14:07Z	m6-persistence-roundtrip-postcondition	sync	no-commit	36f26543d3cc7cb4	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:14:08Z	m6-responsive-promotion-invariant	sync	no-commit	f52cb677bf1ebb00	Verified after M7 fixes (ppu credits crawl & web polish)	holds
+2026-12-29T15:14:09Z	m6-lifecycle-offline-liveness	sync	no-commit	181acb882dbe30f0	Verified after M7 fixes (ppu credits crawl & web polish)	holds

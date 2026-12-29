@@ -1,0 +1,7 @@
+query-v2 test scope=workspace
+zelda.core.ow_rupee_tick_lock_and_cave_enter_exit_edge24 (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in zelda_core:zelda.core.ow_rupee_tick_lock_and_cave_enter_exit_edge24 (zelda_core/tests/overworld_tests.blood:1501)
+
+  rerun: blood test zelda.core.ow_rupee_tick_lock_and_cave_enter_exit_edge24 --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+FAIL m2-rupee-tick-cave-exit-liveness check_failed

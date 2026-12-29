@@ -1,0 +1,1929 @@
+namespace zelda.core
+
+// =========================================================================
+// M3 Complete Dungeon Runtime: Entry/Exit, All 5 Door Types, Push Blocks,
+// Dark Rooms, Side-View Basements & 2-Ladder Tunnels, 10-Rupee Bosses,
+// Hint Old Men (+ Torch Retaliation), Hungry Goriya, Bomb+4, Q2 Muggers,
+// Dual L9 8-Triforce Gate & All 5 Locked M4 Combat Integration Hooks.
+// Zero-alloc, deterministic, caps: [], Blood v0.0.25 compliant.
+// =========================================================================
+
+priv fn dg_save_idx(dungeon_id: u8) -> u64 {
+    if dungeon_id >= 1u8 && dungeon_id <= 9u8 {
+        (dungeon_id - 1u8).to_u64()
+    } else {
+        0u64
+    }
+}
+
+priv fn dg_abs_i32(v: i32) -> i32 {
+    if v < 0i32 { -v } else { v }
+}
+
+priv fn dg_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Clears transient active-session dungeon visited bitmasks in-place (zero heap alloc).
+pub fn clear_session_dungeon_visited(mut g: GameState) {
+    let n = g.session_dungeon_visited.len()
+    for i in 0u64..n {
+        g.session_dungeon_visited[i] = 0u64
+    }
+}
+
+/// Returns true iff `room_id` in dungeon `level` (1..9) is visited in working slot OR current session.
+pub fn is_dungeon_room_visited(g: GameState, level: u8, room_id: u8) -> bool {
+    if level < 1u8 || level > 9u8 || room_id >= 64u8 {
+        return false
+    }
+    let di = dg_save_idx(level)
+    if g.working_slot[0u64].dungeons[di].is_room_visited(room_id) {
+        return true
+    }
+    if di < g.session_dungeon_visited.len() {
+        return (g.session_dungeon_visited[di] & (1u64 << room_id.to_u64())) != 0u64
+    }
+    false
+}
+
+// M4 Note: Unified projectile counting lives in combat.blood.
+
+priv fn dg_spawn_projectile(mut g: GameState, slot: ProjectileSlot) -> bool {
+    let n = g.projectiles.len()
+    for i in 0u64..n {
+        if !g.projectiles[i].active {
+            g.projectiles[i] = slot
+            if g.room.active_projectiles < 255u8 {
+                g.room.active_projectiles += 1u8
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn dg_auto_equip_b_if_empty(mut g: GameState, b_slot_id: u8) {
+    if g.session.equipped_b == 0u8 && b_slot_id >= 1u8 && b_slot_id <= 8u8 {
+        g.session.equipped_b = b_slot_id
+    }
+}
+
+priv fn dg_reequip_b_if_unowned(mut g: GameState) {
+    let eq = g.session.equipped_b
+    if eq >= 1u8 && eq <= 8u8 {
+        let bit = 1u8 << (eq - 1u8)
+        if (g.session.b_items_bitmask & bit) != 0u8 {
+            return
+        }
+    }
+    g.session.equipped_b = 0u8
+    for i in 0u8..8u8 {
+        if (g.session.b_items_bitmask & (1u8 << i)) != 0u8 {
+            g.session.equipped_b = i + 1u8
+            return
+        }
+    }
+}
+
+// =========================================================================
+// 1. Bidirectional Door Geometry & Persistent SRAM Door Pair Helpers
+// =========================================================================
+
+pub fn dungeon_neighbor_room(room_id: u8, dir: Direction) -> Option<u8> {
+    if room_id >= 64u8 {
+        return .None
+    }
+    let col = room_id & 7u8
+    let row = (room_id >> 3u8) & 7u8
+    match dir {
+        .Up => if row > 0u8 { .Some(room_id - 8u8) } else { .None }
+        .Down => if row < 7u8 { .Some(room_id + 8u8) } else { .None }
+        .Left => if col > 0u8 { .Some(room_id - 1u8) } else { .None }
+        .Right => if col < 7u8 { .Some(room_id + 1u8) } else { .None }
+    }
+}
+
+/// Atomically marks BOTH (room_id, dir) and (neighbor, dir.opposite()) in DungeonSlotSave.doors_opened.
+pub fn dungeon_mark_door_opened_pair(mut d: DungeonSlotSave, room_id: u8, dir: Direction) {
+    d.mark_door_opened(room_id, dir)
+    if dungeon_neighbor_room(room_id, dir) is .Some(nbr) {
+        d.mark_door_opened(nbr, dir.opposite())
+    }
+}
+
+priv fn dg_desc_has_shutter(desc: DungeonRoomDesc) -> bool {
+    for i in 0u64..4u64 {
+        if desc.doors[i] is .Shutter {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves return-side Shutter doors for SHUTTER_COND_CLEAR_ENEMIES and SHUTTER_COND_BOSS:
+/// 1. Permanently resolved neighbor gates (L9GateOldMan, fed HungryGoriya, paid Q2Mugger,
+///    cleared RupeeBoss, defeated BossRoom) stay authentically Open in BOTH M3 and M4.
+/// 2. Authentic BossRoom entrance retreat (non-Triforce/non-Zelda/non-NPC-gate doorway)
+///    stays Open so exiting a boss room resets the boss while Boss->Triforce/Zelda stays closed.
+/// 3. In live M3 zero-enemy state (active_enemies == 0 && screen_initial_enemies == 0 && no
+///    unslain enemy history), return doorways into a strictly visited multi-door (deg >= 2)
+///    PushBlock room resolve Open; automatically yields to live M4 combat and NEVER opens
+///    forward into an unvisited PushBlock room!
+priv fn dungeon_is_neighbor_return_gate_open(
+    g: GameState,
+    quest: u8,
+    level: u8,
+    room_id: u8,
+    dir: Direction,
+    d_flags: u16,
+    d_boss_defeated: u8,
+) -> bool {
+    let nbr_opt = dungeon_neighbor_room(room_id, dir)
+    let .Some(nbr) = nbr_opt else {
+        return false
+    }
+    let nbr_desc = dungeon_room_desc(quest, level, nbr)
+    if !nbr_desc.active {
+        return false
+    }
+
+    // 1. Permanently resolved neighbor gates (authentic 1986 NES behavior in BOTH M3 & M4)
+    if (nbr_desc.special is .L9GateOldMan)
+        && (g.session.triforce_mask & TRIFORCE_ALL_8_MASK) == TRIFORCE_ALL_8_MASK
+    {
+        return true
+    }
+    if (nbr_desc.special is .HungryGoriya) && (d_flags & DFLAG_GORIYA_FED) != 0u16 {
+        return true
+    }
+    if nbr_desc.special is .Q2Mugger {
+        let mbit = if nbr_desc.aux_param == 0u8 { DFLAG_MUGGER0_PAID } else { DFLAG_MUGGER1_PAID }
+        if (d_flags & mbit) != 0u16 {
+            return true
+        }
+    }
+    if (nbr_desc.special is .RupeeBoss) && (d_flags & DFLAG_RUPEE_BOSS_DONE) != 0u16 {
+        return true
+    }
+    if nbr_desc.special is .BossRoom {
+        if level == 9u8 {
+            if (g.session.triforce_mask & TRIFORCE_POWER_BIT) != 0u16 {
+                return true
+            }
+        } else if d_boss_defeated != 0u8 {
+            return true
+        }
+    }
+
+    // 2. Authentic BossRoom entrance retreat (non-Triforce/non-Zelda/non-NPC-gate doorways)
+    let cur_desc = dungeon_room_desc(quest, level, room_id)
+    if cur_desc.special is .BossRoom {
+        let is_boss_reward_or_npc_gate = nbr_desc.special
+            is .TriforceRoom | .ZeldaRoom | .HungryGoriya | .Q2Mugger | .L9GateOldMan
+        if !is_boss_reward_or_npc_gate {
+            return true
+        }
+    }
+
+    // 3. Strictly visited multi-door PushBlock neighbor return gate (live M3 zero-enemy state ONLY;
+    //    excludes unvisited PushBlock rooms and 1-door dead-ends like Q2 L1 r37 & Q1 L6 r18,
+    //    and yields immediately to live M4 combat!)
+    if g.room.active_enemies == 0u8 && g.room.screen_initial_enemies == 0u8 {
+        let has_unslain_hist = match lookup_screen_enemies(g, level, room_id) {
+            .Some(e) => !e.cleared_all && e.remaining_count > 0u8
+            .None => false
+        }
+        if !has_unslain_hist {
+            let nbr_is_push_shutter = (nbr_desc.special is .PushBlockShutter)
+                || ((nbr_desc.special is .DarkPushBlock) && (nbr_desc.flags & DROOM_FLAG_STAIR_BY_PUSH) == 0u8)
+            if nbr_is_push_shutter && is_dungeon_room_visited(g, level, nbr) {
+                let nbr_deg: u8 = 0u8
+                for k in 0u8..4u8 {
+                    if !(nbr_desc.doors[k.to_u64()] is .SolidWall) {
+                        nbr_deg += 1u8
+                    }
+                }
+                if nbr_deg >= 2u8 {
+                    return true
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Opens all Shutter doors in the current room in BOTH g.room.doors and g.room_tiles (same frame!).
+pub fn dungeon_open_room_shutters(mut g: GameState) {
+    if g.room.dungeon_id < 1u8 || g.room.dungeon_id > 9u8 {
+        return
+    }
+    let desc = dungeon_room_desc(g.session.quest, g.room.dungeon_id, g.room.screen_id)
+    let opened_any = false
+    for i in 0u8..4u8 {
+        let ui = i.to_u64()
+        if desc.doors[ui] is .Shutter {
+            if !(g.room.doors[ui] is .Open) {
+                opened_any = true
+            }
+            g.room.doors[ui] = .Open
+            if Direction.from_u8(i) is .Some(d) {
+                dungeon_stamp_door(mut g.room_tiles.view_of_mut(), d, .Open)
+            }
+        }
+    }
+    g.dungeon.shutters_open = true
+    g.dungeon.entry_door_held_open = false
+    if opened_any {
+        audio_trigger_sfx(mut g, .DoorUnlock)
+    }
+}
+
+// =========================================================================
+// 2. Dungeon Item Granting & Room Pickup Spawning
+// =========================================================================
+
+pub fn dungeon_grant_item(mut g: GameState, item: ItemId) {
+    let di = dg_save_idx(g.room.dungeon_id)
+    match item {
+        .Boomerang => {
+            g.session.b_items_bitmask |= BITEM_BIT_BOOMERANG
+            if g.session.boomerang_tier < 1u8 {
+                g.session.boomerang_tier = 1u8
+            }
+            dg_auto_equip_b_if_empty(mut g, 1u8)
+        }
+        .MagicalBoomerang => {
+            g.session.b_items_bitmask |= BITEM_BIT_BOOMERANG
+            g.session.boomerang_tier = 2u8
+            dg_auto_equip_b_if_empty(mut g, 1u8)
+        }
+        .Bow => {
+            // Edge Case #19: Bow does NOT grant Arrows!
+            g.session.passives_bitmask |= PASSIVE_BIT_BOW
+            g.session.b_items_bitmask |= BITEM_BIT_BOW
+            dg_auto_equip_b_if_empty(mut g, 3u8)
+        }
+        .SilverArrow => {
+            g.session.passives_bitmask |= PASSIVE_BIT_SILVER_ARROW
+            g.session.arrows = 2u8
+        }
+        .RedCandle => {
+            g.session.b_items_bitmask |= BITEM_BIT_CANDLE
+            g.session.candle_tier = 2u8
+            dg_auto_equip_b_if_empty(mut g, 4u8)
+        }
+        .Recorder => {
+            g.session.b_items_bitmask |= BITEM_BIT_RECORDER
+            dg_auto_equip_b_if_empty(mut g, 5u8)
+        }
+        .MagicalRod => {
+            g.session.b_items_bitmask |= BITEM_BIT_ROD
+            dg_auto_equip_b_if_empty(mut g, 8u8)
+        }
+        .Raft => {
+            g.session.passives_bitmask |= PASSIVE_BIT_RAFT
+        }
+        .Stepladder => {
+            g.session.passives_bitmask |= PASSIVE_BIT_LADDER
+        }
+        .BookOfMagic => {
+            g.session.passives_bitmask |= PASSIVE_BIT_BOOK
+        }
+        .MagicalKey => {
+            g.session.passives_bitmask |= PASSIVE_BIT_MAGICAL_KEY
+        }
+        .RedRing => {
+            g.session.ring = RING_RED
+        }
+        .Key => {
+            if g.session.keys < MAX_KEYS {
+                g.session.keys += 1u8
+            }
+        }
+        .DungeonMap => {
+            g.working_slot[0u64].dungeons[di].map = 1u8
+        }
+        .Compass => {
+            g.working_slot[0u64].dungeons[di].compass = 1u8
+        }
+        .HeartContainer => {
+            if g.player.max_hp_half + 2u8 <= MAX_HP_HALF {
+                g.player.max_hp_half += 2u8
+            } else {
+                g.player.max_hp_half = MAX_HP_HALF
+            }
+            if g.player.hp_half + 2u8 <= g.player.max_hp_half {
+                g.player.hp_half += 2u8
+            } else {
+                g.player.hp_half = g.player.max_hp_half
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn dg_pickup_item_from_desc(desc: DungeonRoomDesc) -> ItemId {
+    match desc.pickup {
+        .SmallKeyFloor | .SmallKeyClear => .Key
+        .Map => .DungeonMap
+        .Compass => .Compass
+        .HeartContainer => .HeartContainer
+        .MajorItem => match ItemId.from_u8(desc.aux_param) {
+            .Some(it) => it
+            .None => .None
+        }
+        .TriforceShard => .TriforceShard
+        .TriforceOfPower => .TriforcePower
+        .None => .None
+    }
+}
+
+// =========================================================================
+// 3. Dungeon Room Loader, Entry Curtain, Direct Entry, Exit & Auto-Walk
+// =========================================================================
+
+/// Loads a dungeon room into g.room, g.dungeon, and g.room_tiles (zero heap alloc).
+/// CRITICAL: Marks rooms_visited WITHOUT calling sync_active_slot_to_sram or mark_dirty()!
+pub fn load_dungeon_room(mut g: GameState, dungeon_id: u8, room_id: u8) {
+    if g.room_tiles.len() < ROOM_TILE_COUNT || dungeon_id < 1u8 || dungeon_id > 9u8 {
+        return
+    }
+    let di = dg_save_idx(dungeon_id)
+    let meta = dungeon_meta(g.session.quest, dungeon_id)
+    let desc = dungeon_room_desc(g.session.quest, dungeon_id, room_id)
+
+    // Mark room visited in transient session bitmask ONLY (never mutates SaveData before commit!)
+    if room_id < 64u8 && di < g.session_dungeon_visited.len() {
+        g.session_dungeon_visited[di] |= 1u64 << room_id.to_u64()
+    }
+
+    let d_save = g.working_slot[0u64].dungeons[di]
+    let saved_ret_sid = g.dungeon.return_screen_id
+    let saved_ret_x = g.dungeon.return_x_fp
+    let saved_ret_y = g.dungeon.return_y_fp
+    let saved_entry_dir = g.dungeon.entry_dir
+    let saved_held_open = g.dungeon.entry_door_held_open
+    let saved_entry_grace = g.dungeon.entry_grace_frames
+
+    g.dungeon = DungeonState {
+        return_x_fp: saved_ret_x
+        return_y_fp: saved_ret_y
+        rupee_boss_mask: 0u16
+        basement_flag_bit: 0u16
+        return_screen_id: saved_ret_sid
+        palette: meta.palette
+        special: desc.special
+        npc_kind: .None
+        npc_param: 0u8
+        npc_resolved: false
+        old_man_retaliating: false
+        torch_fire_timer: 0u8
+        torch_fire_side: 0u8
+        shutter_cond: SHUTTER_COND_NONE
+        shutters_open: true
+        entry_dir: saved_entry_dir
+        entry_door_held_open: saved_held_open
+        enemies_cleared: false
+        has_push_block: false
+        block_pushed: false
+        block_needs_clear: false
+        block_tx: 255u8
+        block_ty: 255u8
+        block_dir_mask: 0u8
+        block_push_dir: 255u8
+        block_push_frames: 0u8
+        stairs_revealed: false
+        stairs_tx: 255u8
+        stairs_ty: 255u8
+        stairs_ret_tx: 7u8
+        stairs_ret_ty: 5u8
+        stairs_grace_frames: 0u8
+        room_pickup_item: .None
+        room_pickup_tx: 255u8
+        room_pickup_ty: 255u8
+        room_pickup_spawned: false
+        basement_kind: BASEMENT_KIND_NONE
+        basement_item: .None
+        basement_item_taken: false
+        tunnel_room_a: 255u8
+        tunnel_room_b: 255u8
+        basement_return_room: room_id
+        basement_grace_frames: 0u8
+        entry_grace_frames: saved_entry_grace
+        fanfare_timer: 0u8
+        triforce_fanfare_timer: 0u8
+        choice_active: [false, false]
+        npc_text_chars: 0u8
+    }
+
+    // Dark room status (single source of truth -> telemetry[15] b26)
+    let is_dark = desc.special is .DarkRoom | .DarkPushBlock
+    g.room.is_dark = is_dark
+    g.room.is_lit = false
+    g.room.active_enemies = 0u8
+    g.room.screen_initial_enemies = 0u8
+    g.room.room_cleared = false
+
+    // Check 6-screen clear history (strictly requires cleared_all == true to prevent phantom clears)
+    let hist_cleared = match lookup_screen_enemies(g, dungeon_id, room_id) {
+        .Some(e) => e.cleared_all
+        .None => false
+    }
+    if hist_cleared {
+        g.dungeon.enemies_cleared = true
+        g.room.room_cleared = true
+        g.room.screen_initial_enemies = 1u8
+    }
+
+    let has_shutter = dg_desc_has_shutter(desc)
+
+    // Configure room specials, NPCs, choices, RupeeBoss & shutter conditions
+    match desc.special {
+        .L9GateOldMan => {
+            let has_8 = (g.session.triforce_mask & TRIFORCE_ALL_8_MASK) == TRIFORCE_ALL_8_MASK
+            g.dungeon.npc_kind = .L9GateOldMan
+            g.dungeon.npc_resolved = has_8
+            g.dungeon.shutter_cond = SHUTTER_COND_L9_GATE
+            g.dungeon.shutters_open = has_8
+        }
+        .HintOldMan => {
+            g.dungeon.npc_kind = .HintOldMan
+            g.dungeon.npc_param = desc.aux_param
+            g.dungeon.npc_resolved = false
+        }
+        .HungryGoriya => {
+            let fed = (d_save.item_flags & DFLAG_GORIYA_FED) != 0u16
+            g.dungeon.npc_kind = if fed { .None } else { .HungryGoriya }
+            g.dungeon.npc_resolved = fed
+            g.dungeon.shutter_cond = SHUTTER_COND_GORIYA
+            g.dungeon.shutters_open = fed
+        }
+        .BombUpgrade => {
+            let bought = (d_save.item_flags & DFLAG_BOMB_UPGRADE_TAKEN) != 0u16
+            g.dungeon.npc_kind = if bought { .None } else { .BombUpgrade }
+            g.dungeon.npc_resolved = bought
+            g.dungeon.choice_active = [!bought, false]
+        }
+        .Q2Mugger => {
+            let mbit = if desc.aux_param == 0u8 { DFLAG_MUGGER0_PAID } else { DFLAG_MUGGER1_PAID }
+            let paid = (d_save.item_flags & mbit) != 0u16
+            g.dungeon.npc_kind = if paid { .None } else { .Q2Mugger }
+            g.dungeon.npc_param = desc.aux_param
+            g.dungeon.npc_resolved = paid
+            g.dungeon.choice_active = [!paid, !paid]
+            g.dungeon.shutter_cond = SHUTTER_COND_MUGGER
+            g.dungeon.shutters_open = paid
+        }
+        .BossRoom => {
+            g.dungeon.shutter_cond = SHUTTER_COND_BOSS
+            if dungeon_id == 9u8 {
+                g.dungeon.shutters_open = (g.session.triforce_mask & TRIFORCE_POWER_BIT) != 0u16
+            } else {
+                g.dungeon.shutters_open = d_save.boss_defeated != 0u8
+            }
+        }
+        .TriforceRoom => {
+            g.dungeon.shutter_cond = SHUTTER_COND_BOSS
+            g.dungeon.shutters_open = d_save.boss_defeated != 0u8
+        }
+        .ZeldaRoom => {
+            g.dungeon.npc_kind = .PrincessZelda
+            g.dungeon.shutter_cond = SHUTTER_COND_BOSS
+            g.dungeon.shutters_open = (g.session.triforce_mask & TRIFORCE_POWER_BIT) != 0u16
+        }
+        .PushBlockShutter => {
+            if has_shutter {
+                g.dungeon.shutter_cond = SHUTTER_COND_PUSH_BLOCK
+                g.dungeon.shutters_open = false
+            }
+        }
+        .DarkPushBlock => {
+            if has_shutter && (desc.flags & DROOM_FLAG_STAIR_BY_PUSH) == 0u8 {
+                g.dungeon.shutter_cond = SHUTTER_COND_PUSH_BLOCK
+                g.dungeon.shutters_open = false
+            } else if has_shutter {
+                g.dungeon.shutter_cond = SHUTTER_COND_CLEAR_ENEMIES
+                g.dungeon.shutters_open = hist_cleared
+            }
+        }
+        .RupeeBoss => {
+            let done = (d_save.item_flags & DFLAG_RUPEE_BOSS_DONE) != 0u16
+            g.dungeon.rupee_boss_mask = if done { 0u16 } else { DG_RUPEE_BOSS_FULL_MASK }
+            if has_shutter {
+                g.dungeon.shutter_cond = SHUTTER_COND_RUPEE_BOSS
+                g.dungeon.shutters_open = done
+            }
+        }
+        .Normal | .PushBlockStairs | .DarkRoom => {
+            if has_shutter {
+                g.dungeon.shutter_cond = SHUTTER_COND_CLEAR_ENEMIES
+                g.dungeon.shutters_open = hist_cleared
+            }
+        }
+    }
+
+    // Resolve live effective doors (Locked & Bombable check SRAM; Shutter holds entry side open until autowalk completes)
+    let entry_side_idx = g.dungeon.entry_dir.opposite().to_u8().to_u64()
+    for i in 0u8..4u8 {
+        let ui = i.to_u64()
+        let raw_dk = desc.doors[ui]
+        let dir: Direction = match Direction.from_u8(i) {
+            .Some(d) => d
+            .None => .Up
+        }
+        let eff_dk: DoorKind = match raw_dk {
+            .SolidWall => .SolidWall
+            .Open => .Open
+            .WalkThrough => .WalkThrough
+            .Locked => if d_save.is_door_opened(room_id, dir) { .Open } else { .Locked }
+            .Bombable => if d_save.is_door_opened(room_id, dir) { .Open } else { .Bombable }
+            .Shutter => {
+                if g.dungeon.shutters_open {
+                    .Open
+                } else if g.dungeon.entry_door_held_open && ui == entry_side_idx {
+                    .Open
+                } else if (g.dungeon.shutter_cond == SHUTTER_COND_CLEAR_ENEMIES
+                    || g.dungeon.shutter_cond == SHUTTER_COND_BOSS)
+                    && dungeon_is_neighbor_return_gate_open(
+                        g,
+                        g.session.quest,
+                        dungeon_id,
+                        room_id,
+                        dir,
+                        d_save.item_flags,
+                        d_save.boss_defeated,
+                    )
+                {
+                    .Open
+                } else {
+                    .Shutter
+                }
+            }
+        }
+        g.room.doors[ui] = eff_dk
+    }
+
+    // Configure Push Block from template metadata
+    let (ptx, pty, pmask) = dungeon_template_push(desc.template_id)
+    if ptx < 16u8 && pty < 11u8 {
+        g.dungeon.has_push_block = true
+        g.dungeon.block_tx = ptx
+        g.dungeon.block_ty = pty
+        g.dungeon.block_dir_mask = pmask
+        g.dungeon.block_needs_clear = desc.enemy_seed != 0u8
+    }
+
+    // Configure Stairs / Basement / Tunnel from template metadata
+    let (stx, sty, rtx, rty) = dungeon_template_stair(desc.template_id)
+    g.dungeon.stairs_tx = stx
+    g.dungeon.stairs_ty = sty
+    g.dungeon.stairs_ret_tx = rtx
+    g.dungeon.stairs_ret_ty = rty
+    if !(desc.stair_kind is .None) && stx < 16u8 && sty < 11u8 {
+        g.dungeon.stairs_revealed = (desc.flags & DROOM_FLAG_STAIR_BY_PUSH) == 0u8
+    }
+
+    // Configure Floor / Clear Pickup from desc.pickup
+    let (pk_tx, pk_ty) = dungeon_template_pickup(desc.template_id)
+    g.dungeon.room_pickup_tx = pk_tx
+    g.dungeon.room_pickup_ty = pk_ty
+    let pk_item = dg_pickup_item_from_desc(desc)
+    g.dungeon.room_pickup_item = pk_item
+    if !(pk_item is .None) && !d_save.is_room_item_taken(room_id) {
+        let rb_done = (d_save.item_flags & DFLAG_RUPEE_BOSS_DONE) != 0u16
+        let spawn_now = match desc.pickup {
+            .SmallKeyFloor => true
+            .Map => d_save.map == 0u8
+            .Compass => d_save.compass == 0u8 && (!(desc.special is .RupeeBoss) || rb_done)
+            .SmallKeyClear => if desc.special is .RupeeBoss { rb_done } else { hist_cleared }
+            .MajorItem => ((desc.flags & DROOM_FLAG_PICKUP_CLEAR) == 0u8) || hist_cleared
+            .HeartContainer => d_save.boss_defeated != 0u8 && (d_save.item_flags & DFLAG_BOSS_HC_TAKEN) == 0u16
+            .TriforceShard => d_save.triforce_taken == 0u8
+            .TriforceOfPower => d_save.boss_defeated != 0u8 && (g.session.triforce_mask & TRIFORCE_POWER_BIT) == 0u16
+            .None => false
+        }
+        g.dungeon.room_pickup_spawned = spawn_now
+    }
+
+    let npc_blocks = !(g.dungeon.npc_kind is .None) && !(g.dungeon.npc_kind is .PrincessZelda)
+    let tile_cfg = DungeonTileConfig {
+        block_pushed: false
+        stairs_revealed: g.dungeon.stairs_revealed
+        npc_present: npc_blocks
+        block_tx: g.dungeon.block_tx
+        block_ty: g.dungeon.block_ty
+        pad0: 0u8
+        pad1: 0u8
+        pad2: 0u8
+    }
+    materialize_dungeon_tiles(desc, g.room.doors, tile_cfg, mut g.room_tiles.view_of_mut())
+    spawn_dungeon_room_enemies(mut g, dungeon_id, room_id)
+    dungeon_sync_enemy_shutters_for_room(mut g, room_id)
+}
+
+/// Called by step_cave on frame 14 of CaveKind.DungeonGateStub curtain to enter GameMode.Dungeon.
+pub fn dungeon_enter_from_cave(mut g: GameState) {
+    let level = if g.cave.aux_param >= 1u8 && g.cave.aux_param <= 9u8 { g.cave.aux_param } else { 1u8 }
+    let meta = dungeon_meta(g.session.quest, level)
+    let ret_sid = g.cave.return_screen_id & 127u8
+    let ret_x = g.cave.return_x_fp
+    let ret_y = g.cave.return_y_fp
+
+    clear_combat_entities(mut g)
+    reset_dungeon_history(mut g)
+    flush_rupee_tick(mut g)
+    g.cave.active = false
+    g.room.cave_id = 0u8
+    g.room.dungeon_id = level
+    g.room.dungeon_entry_screen = meta.entry_room
+    g.room.screen_id = meta.entry_room
+    g.flow.mode = .Dungeon
+    g.flow.mode_timer = 0u32
+
+    g.dungeon.return_screen_id = ret_sid
+    g.dungeon.return_x_fp = ret_x
+    g.dungeon.return_y_fp = ret_y
+    g.dungeon.entry_dir = .Up
+    g.dungeon.entry_door_held_open = false
+    g.dungeon.entry_grace_frames = DUNGEON_ENTRY_GRACE_FRAMES
+
+    g.player.clock_active = false
+    g.player.knockback_frames = 0u8
+    g.player.on_ladder = false
+    g.player.on_raft = false
+    g.player.candle_used_on_screen = false
+    g.player.use_item_timer = 0u8
+    g.player.attack_timer = 0u8
+    g.player.set_pos_px(DUNGEON_ENTRY_SPAWN_X_PX, DUNGEON_CURTAIN_SPAWN_Y_PX)
+    g.player.dir = .Up
+    g.player.prev_move_dir = .Up
+    g.player.autowalk_dir = .Up
+    g.player.autowalk_fp = DUNGEON_CURTAIN_STEPIN_FP // 12 px = 8f -> lands cleanly at (120, 192)
+
+    load_dungeon_room(mut g, level, meta.entry_room)
+}
+
+/// Direct API to enter any dungeon level 1..9 (populates Overworld return coords from DungeonMeta).
+pub fn dungeon_enter(mut g: GameState, level: u8) {
+    let lv = if level >= 1u8 && level <= 9u8 { level } else { 1u8 }
+    let meta = dungeon_meta(g.session.quest, lv)
+    clear_combat_entities(mut g)
+    reset_dungeon_history(mut g)
+    flush_rupee_tick(mut g)
+
+    g.cave.active = false
+    g.room.cave_id = 0u8
+    g.room.dungeon_id = lv
+    g.room.dungeon_entry_screen = meta.entry_room
+    g.room.screen_id = meta.entry_room
+    g.flow.mode = .Dungeon
+    g.flow.mode_timer = 0u32
+
+    g.dungeon.return_screen_id = meta.ow_exit_screen
+    g.dungeon.return_x_fp = (meta.ow_exit_tx.to_i32() * 16i32) << FP_SHIFT
+    g.dungeon.return_y_fp = (PLAYFIELD_Y_I32 + meta.ow_exit_ty.to_i32() * 16i32) << FP_SHIFT
+    g.dungeon.entry_dir = .Up
+    g.dungeon.entry_door_held_open = false
+    g.dungeon.entry_grace_frames = DUNGEON_ENTRY_GRACE_FRAMES
+
+    g.player.clock_active = false
+    g.player.knockback_frames = 0u8
+    g.player.on_ladder = false
+    g.player.on_raft = false
+    g.player.candle_used_on_screen = false
+    g.player.use_item_timer = 0u8
+    g.player.attack_timer = 0u8
+    g.player.set_pos_px(DUNGEON_ENTRY_SPAWN_X_PX, LINK_MAX_Y_PX)
+    g.player.dir = .Up
+    g.player.prev_move_dir = .Up
+    g.player.autowalk_dir = .Up
+    g.player.autowalk_fp = DUNGEON_AUTOWALK_FP // 32 px = 22f -> lands cleanly at (120, 192)
+
+    load_dungeon_room(mut g, lv, meta.entry_room)
+    audio_trigger_sfx(mut g, .Stairs)
+}
+
+/// Returns true iff Link is positioned to exit the current dungeon South back to the Overworld.
+pub fn is_dungeon_overworld_exit(g: GameState) -> bool {
+    if !(g.flow.mode is .Dungeon) || g.room.dungeon_id < 1u8 || g.room.dungeon_id > 9u8 {
+        return false
+    }
+    if g.room.screen_id != g.room.dungeon_entry_screen {
+        return false
+    }
+    let desc = dungeon_room_desc(g.session.quest, g.room.dungeon_id, g.room.screen_id)
+    if (desc.flags & DROOM_FLAG_OW_EXIT) == 0u8 {
+        return false
+    }
+    let px = g.player.x_px()
+    px >= 112i32 && px <= 128i32
+}
+
+/// Exits the current dungeon cleanly back to its exact dry Overworld entrance tile.
+pub fn dungeon_exit_to_overworld(mut g: GameState) {
+    let lv = if g.room.dungeon_id >= 1u8 && g.room.dungeon_id <= 9u8 { g.room.dungeon_id } else { 1u8 }
+    let meta = dungeon_meta(g.session.quest, lv)
+    let ret_sid = if g.dungeon.return_screen_id < 128u8 {
+        g.dungeon.return_screen_id
+    } else {
+        meta.ow_exit_screen
+    }
+    let ret_x = g.dungeon.return_x_fp
+    let ret_y = g.dungeon.return_y_fp
+
+    clear_combat_entities(mut g)
+    reset_dungeon_history(mut g)
+    flush_rupee_tick(mut g)
+
+    g.room.dungeon_id = 0u8
+    g.room.dungeon_entry_screen = 0u8
+    g.room.screen_id = ret_sid
+    g.room.cave_id = 0u8
+    g.room.is_dark = false
+    g.room.is_lit = false
+    g.room.active_enemies = 0u8
+    g.room.screen_initial_enemies = 0u8
+    g.room.room_cleared = false
+    g.dungeon = DungeonState {}
+
+    g.player.clock_active = false
+    g.player.knockback_frames = 0u8
+    g.player.candle_used_on_screen = false
+    g.player.on_ladder = false
+    g.player.on_raft = false
+    g.player.use_item_timer = 0u8
+    g.player.attack_timer = 0u8
+    g.player.autowalk_fp = 0i32
+    g.overworld.lost_woods_step = 0u8
+    g.overworld.lost_hills_step = 0u8
+
+    g.flow.mode = .Overworld
+    load_room_layout(mut g, 0u8, ret_sid)
+
+    // Guarantee dry landing even if dungeon was entered directly without saved return coords
+    if collides_terrain(g.room_tiles.view_of(), ret_x >> FP_SHIFT, ret_y >> FP_SHIFT) {
+        g.room.screen_id = meta.ow_exit_screen
+        load_room_layout(mut g, 0u8, meta.ow_exit_screen)
+        g.player.set_pos_px(meta.ow_exit_tx.to_i32() * 16i32, PLAYFIELD_Y_I32 + meta.ow_exit_ty.to_i32() * 16i32)
+    } else {
+        g.player.x_fp = ret_x
+        g.player.y_fp = ret_y
+    }
+    g.player.dir = .Down
+    g.player.prev_move_dir = .Down
+    g.player.moving = false
+    audio_trigger_sfx(mut g, .Stairs)
+}
+
+pub fn try_exit_dungeon(mut g: GameState) -> bool {
+    if !is_dungeon_overworld_exit(g) {
+        return false
+    }
+    if g.dungeon.entry_grace_frames > 0u8 || is_rupee_tick_active(g) {
+        return false
+    }
+    dungeon_exit_to_overworld(mut g)
+    true
+}
+
+/// Resolves neighboring dungeon room iff live door in `dir` is passable and target room exists.
+pub fn resolve_dungeon_exit_screen(g: GameState, dir: Direction) -> Option<u8> {
+    if !(g.flow.mode is .Dungeon) || g.room.dungeon_id < 1u8 || g.room.dungeon_id > 9u8 {
+        return .None
+    }
+    let di_u64 = dir.to_u8().to_u64()
+    let dk = g.room.doors[di_u64]
+    if !dk.is_passable() {
+        return .None
+    }
+    // Fail-safe frame-0 guard: never permit exiting through an open SHUTTER_COND_CLEAR_ENEMIES
+    // shutter when live M4 enemies or unslain enemy history are active unless permanently open.
+    if g.dungeon.shutter_cond == SHUTTER_COND_CLEAR_ENEMIES && !g.dungeon.shutters_open {
+        let desc = dungeon_room_desc(g.session.quest, g.room.dungeon_id, g.room.screen_id)
+        if desc.doors[di_u64] is .Shutter {
+            let has_unslain_hist = match lookup_screen_enemies(g, g.room.dungeon_id, g.room.screen_id) {
+                .Some(e) => !e.cleared_all && e.remaining_count > 0u8
+                .None => false
+            }
+            if g.room.active_enemies > 0u8 || g.room.screen_initial_enemies > 0u8 || has_unslain_hist {
+                let di = dg_save_idx(g.room.dungeon_id)
+                let d_save = g.working_slot[0u64].dungeons[di]
+                if !dungeon_is_neighbor_return_gate_open(
+                    g,
+                    g.session.quest,
+                    g.room.dungeon_id,
+                    g.room.screen_id,
+                    dir,
+                    d_save.item_flags,
+                    d_save.boss_defeated,
+                ) {
+                    return .None
+                }
+            }
+        }
+    }
+    let meta = dungeon_meta(g.session.quest, g.room.dungeon_id)
+    let nbr_opt = dungeon_neighbor_room(g.room.screen_id, dir)
+    let .Some(nbr) = nbr_opt else {
+        return .None
+    }
+    if (meta.room_mask & (1u64 << nbr.to_u64())) == 0u64 {
+        return .None
+    }
+    .Some(nbr)
+}
+
+/// Re-closes ALL non-permanently-open Shutter doors in SHUTTER_COND_CLEAR_ENEMIES rooms
+/// whenever live M4 enemies or unslain 6-screen enemy history are active. Preserves Branch 1
+/// permanently resolved neighbor gates and never slams entry doorway mid-autowalk. Zero allocs.
+pub fn dungeon_sync_enemy_shutters_for_room(mut g: GameState, room_id: u8) {
+    if !(g.flow.mode is .Dungeon) || g.room.dungeon_id < 1u8 || g.room.dungeon_id > 9u8 {
+        return
+    }
+    if g.dungeon.shutter_cond != SHUTTER_COND_CLEAR_ENEMIES || g.dungeon.shutters_open {
+        return
+    }
+    let has_unslain_hist = match lookup_screen_enemies(g, g.room.dungeon_id, room_id) {
+        .Some(e) => !e.cleared_all && e.remaining_count > 0u8
+        .None => false
+    }
+    if g.room.active_enemies == 0u8 && g.room.screen_initial_enemies == 0u8 && !has_unslain_hist {
+        return
+    }
+    let desc = dungeon_room_desc(g.session.quest, g.room.dungeon_id, room_id)
+    let di = dg_save_idx(g.room.dungeon_id)
+    let d_save = g.working_slot[0u64].dungeons[di]
+    let eside_idx = g.dungeon.entry_dir.opposite().to_u8().to_u64()
+    let slammed = false
+
+    for i in 0u8..4u8 {
+        let ui = i.to_u64()
+        if !(desc.doors[ui] is .Shutter) || (g.room.doors[ui] is .Shutter) {
+            continue
+        }
+        // Never slam the entry doorway while Link is still mid-autowalk or scrolling into the room
+        if (g.player.autowalk_fp > 0i32 || g.dungeon.entry_door_held_open) && ui == eside_idx {
+            continue
+        }
+        let dir: Direction = match Direction.from_u8(i) {
+            .Some(d) => d
+            .None => .Up
+        }
+        let keep_open = dungeon_is_neighbor_return_gate_open(
+            g,
+            g.session.quest,
+            g.room.dungeon_id,
+            room_id,
+            dir,
+            d_save.item_flags,
+            d_save.boss_defeated,
+        )
+        if !keep_open {
+            let was_clear = !collides_terrain(g.room_tiles.view_of(), g.player.x_px(), g.player.y_px())
+            g.room.doors[ui] = .Shutter
+            dungeon_stamp_door(mut g.room_tiles.view_of_mut(), dir, .Shutter)
+            if g.player.autowalk_fp == 0i32
+                && was_clear
+                && collides_terrain(g.room_tiles.view_of(), g.player.x_px(), g.player.y_px())
+            {
+                match dir {
+                    .Up => if g.player.y_px() < 88i32 { g.player.y_fp = 88i32 << FP_SHIFT }
+                    .Down => if g.player.y_px() > 192i32 { g.player.y_fp = 192i32 << FP_SHIFT }
+                    .Left => if g.player.x_px() < 32i32 { g.player.x_fp = 32i32 << FP_SHIFT }
+                    .Right => if g.player.x_px() > 208i32 { g.player.x_fp = 208i32 << FP_SHIFT }
+                }
+            }
+            slammed = true
+        }
+    }
+
+    if slammed && !(g.audio.sfx_id is .BossRoarDragon | .BossRoarDigdogger) {
+        audio_trigger_sfx(mut g, .ShutterSlam)
+    }
+}
+
+pub fn dungeon_sync_enemy_shutters(mut g: GameState) {
+    dungeon_sync_enemy_shutters_for_room(mut g, g.room.screen_id)
+}
+
+/// Called from player_step_autowalk the exact frame autowalk_fp reaches 0 in GameMode.Dungeon.
+/// Slams entry-side AND non-entry enemy-gated Shutters closed with SfxId.ShutterSlam.
+pub fn dungeon_on_autowalk_complete(mut g: GameState) {
+    if !(g.flow.mode is .Dungeon) || g.room.dungeon_id < 1u8 || g.room.dungeon_id > 9u8 {
+        return
+    }
+    let was_held = g.dungeon.entry_door_held_open
+    g.dungeon.entry_door_held_open = false
+    if g.dungeon.shutters_open {
+        return
+    }
+    if g.dungeon.shutter_cond == SHUTTER_COND_CLEAR_ENEMIES {
+        dungeon_sync_enemy_shutters(mut g)
+        return
+    }
+    if !was_held {
+        return
+    }
+    let desc = dungeon_room_desc(g.session.quest, g.room.dungeon_id, g.room.screen_id)
+    let eside = g.dungeon.entry_dir.opposite()
+    let ei = eside.to_u8().to_u64()
+    if !(desc.doors[ei] is .Shutter) {
+        return
+    }
+    if g.dungeon.shutter_cond == SHUTTER_COND_BOSS {
+        let di = dg_save_idx(g.room.dungeon_id)
+        let d_save = g.working_slot[0u64].dungeons[di]
+        if dungeon_is_neighbor_return_gate_open(
+            g,
+            g.session.quest,
+            g.room.dungeon_id,
+            g.room.screen_id,
+            eside,
+            d_save.item_flags,
+            d_save.boss_defeated,
+        ) {
+            return
+        }
+    }
+    g.room.doors[ei] = .Shutter
+    dungeon_stamp_door(mut g.room_tiles.view_of_mut(), eside, .Shutter)
+    audio_trigger_sfx(mut g, .ShutterSlam)
+}
+
+// =========================================================================
+// 4. All 5 Door Types: Locked Unlock & Bombable Wall Blast
+// =========================================================================
+
+priv fn dg_is_aligned_at_door(px: i32, py: i32, dir: Direction) -> bool {
+    match dir {
+        .Up => px >= 112i32 && px <= 128i32 && py >= 84i32 && py <= 96i32
+        .Down => px >= 112i32 && px <= 128i32 && py >= 188i32 && py <= 196i32
+        .Left => px >= 28i32 && px <= 36i32 && py >= 136i32 && py <= 144i32
+        .Right => px >= 204i32 && px <= 212i32 && py >= 136i32 && py <= 144i32
+    }
+}
+
+/// Attempts to unlock a Locked door in `dir` using 1 Small Key or Magical Key (0 keys consumed).
+/// Persists bidirectionally across both rooms in SRAM doors_opened[32] and commits dirty atomically.
+pub fn dungeon_try_unlock_door(mut g: GameState, dir: Direction) -> bool {
+    if !(g.flow.mode is .Dungeon) || g.room.dungeon_id < 1u8 || g.room.dungeon_id > 9u8 {
+        return false
+    }
+    let di_u64 = dir.to_u8().to_u64()
+    if !(g.room.doors[di_u64] is .Locked) {
+        return false
+    }
+    let has_mag_key = (g.session.passives_bitmask & PASSIVE_BIT_MAGICAL_KEY) != 0u8
+    if !has_mag_key && g.session.keys == 0u8 {
+        return false
+    }
+    if !has_mag_key {
+        g.session.keys -= 1u8
+    }
+    let dg_i = dg_save_idx(g.room.dungeon_id)
+    dungeon_mark_door_opened_pair(mut g.working_slot[0u64].dungeons[dg_i], g.room.screen_id, dir)
+    g.room.doors[di_u64] = .Open
+    dungeon_stamp_door(mut g.room_tiles.view_of_mut(), dir, .Open)
+    audio_trigger_sfx(mut g, .DoorUnlock)
+    true
+}
+
+/// Tests BombBlast center (blast_tx, blast_ty) against all 4 walls; ONLY opens DoorKind.Bombable!
+/// SolidWall, Locked, Shutter, Open, and Q2 WalkThrough walls are 100% immune (Edge Case #23).
+pub fn dungeon_try_bomb_wall(mut g: GameState, blast_tx: u8, blast_ty: u8) -> bool {
+    if !(g.flow.mode is .Dungeon) || g.room.dungeon_id < 1u8 || g.room.dungeon_id > 9u8 {
+        return false
+    }
+    let desc = dungeon_room_desc(g.session.quest, g.room.dungeon_id, g.room.screen_id)
+    if desc.special is .HintOldMan | .L9GateOldMan | .ZeldaRoom {
+        return false
+    }
+    let meta = dungeon_meta(g.session.quest, g.room.dungeon_id)
+    let dg_i = dg_save_idx(g.room.dungeon_id)
+    let opened = false
+
+    for i in 0u8..4u8 {
+        let ui = i.to_u64()
+        if !(g.room.doors[ui] is .Bombable) {
+            continue
+        }
+        let dir: Direction = match Direction.from_u8(i) {
+            .Some(d) => d
+            .None => .Up
+        }
+        let in_aoe = match dir {
+            .Up => blast_tx >= 6u8 && blast_tx <= 9u8 && blast_ty <= 2u8
+            .Down => blast_tx >= 6u8 && blast_tx <= 9u8 && blast_ty >= 8u8
+            .Left => blast_tx <= 2u8 && blast_ty >= 4u8 && blast_ty <= 6u8
+            .Right => blast_tx >= 13u8 && blast_ty >= 4u8 && blast_ty <= 6u8
+        }
+        if !in_aoe {
+            continue
+        }
+        let nbr_opt = dungeon_neighbor_room(g.room.screen_id, dir)
+        let .Some(nbr) = nbr_opt else {
+            continue
+        }
+        if (meta.room_mask & (1u64 << nbr.to_u64())) == 0u64 {
+            continue
+        }
+        let nbr_desc = dungeon_room_desc(g.session.quest, g.room.dungeon_id, nbr)
+        if nbr_desc.special is .HintOldMan | .L9GateOldMan | .ZeldaRoom {
+            continue
+        }
+        dungeon_mark_door_opened_pair(mut g.working_slot[0u64].dungeons[dg_i], g.room.screen_id, dir)
+        g.room.doors[ui] = .Open
+        dungeon_stamp_door(mut g.room_tiles.view_of_mut(), dir, .Open)
+        opened = true
+    }
+
+    if opened {
+        audio_trigger_sfx(mut g, .SecretChime)
+    }
+    opened
+}
+
+// =========================================================================
+// 5. Blocked Flush Interaction: Locked Door Unlock & Push Block Slide
+// =========================================================================
+
+priv fn dg_probe_push_block(tiles: [u8], px: i32, py: i32, dir: Direction, target_tx: u8, target_ty: u8) -> bool {
+    if tiles.len() < ROOM_TILE_COUNT {
+        return false
+    }
+    let push_id = TileKind.PushBlock.to_u8()
+    for k in 0i32..3i32 {
+        let probe_x: i32 = match dir {
+            .Left => px - 1i32
+            .Right => px + 16i32
+            .Up | .Down => match k {
+                0i32 => px + 8i32
+                1i32 => px + 2i32
+                _ => px + 13i32
+            }
+        }
+        let probe_y: i32 = match dir {
+            .Up => py + 7i32
+            .Down => py + 16i32
+            .Left | .Right => match k {
+                0i32 => py + 12i32
+                1i32 => py + 9i32
+                _ => py + 14i32
+            }
+        }
+        if probe_x < 0i32 || probe_x >= 256i32 || probe_y < PLAYFIELD_Y_I32 || probe_y >= 240i32 {
+            continue
+        }
+        let tx = (probe_x / 16i32).to_u8()
+        let ty = ((probe_y - PLAYFIELD_Y_I32) / 16i32).to_u8()
+        if tx == target_tx && ty == target_ty && tiles[ty.to_u64() * 16u64 + tx.to_u64()] == push_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Called from player.blood when Link is blocked flush along want_dir in GameMode.Dungeon.
+pub fn step_dungeon_blocked_interact(mut g: GameState, want_dir: Direction) {
+    if !(g.flow.mode is .Dungeon) || g.room.dungeon_id < 1u8 || g.room.dungeon_id > 9u8 {
+        g.dungeon.block_push_frames = 0u8
+        g.dungeon.block_push_dir = 255u8
+        return
+    }
+    let px = g.player.x_px()
+    let py = g.player.y_px()
+
+    // 1. Locked Door unlock on flush corridor push
+    if dg_is_aligned_at_door(px, py, want_dir) && (g.room.doors[want_dir.to_u8().to_u64()] is .Locked) {
+        if dungeon_try_unlock_door(mut g, want_dir) {
+            g.dungeon.block_push_frames = 0u8
+            g.dungeon.block_push_dir = 255u8
+            return
+        }
+    }
+
+    // 2. Push Block cardinal slide (12f hold, enemy-clear gated when active_enemies > 0)
+    if !g.dungeon.has_push_block || g.dungeon.block_pushed {
+        g.dungeon.block_push_frames = 0u8
+        g.dungeon.block_push_dir = 255u8
+        return
+    }
+    if g.dungeon.block_needs_clear && g.room.active_enemies > 0u8 && !g.dungeon.enemies_cleared {
+        g.dungeon.block_push_frames = 0u8
+        g.dungeon.block_push_dir = 255u8
+        return
+    }
+    let dir_bit = 1u8 << want_dir.to_u8()
+    if (g.dungeon.block_dir_mask & dir_bit) == 0u8 {
+        g.dungeon.block_push_frames = 0u8
+        g.dungeon.block_push_dir = 255u8
+        return
+    }
+    if !dg_probe_push_block(g.room_tiles.view_of(), px, py, want_dir, g.dungeon.block_tx, g.dungeon.block_ty) {
+        g.dungeon.block_push_frames = 0u8
+        g.dungeon.block_push_dir = 255u8
+        return
+    }
+
+    let dtx_i32 = g.dungeon.block_tx.to_i32() + want_dir.dx()
+    let dty_i32 = g.dungeon.block_ty.to_i32() + want_dir.dy()
+    if dtx_i32 < 2i32 || dtx_i32 > 13i32 || dty_i32 < 2i32 || dty_i32 > 8i32 {
+        g.dungeon.block_push_frames = 0u8
+        g.dungeon.block_push_dir = 255u8
+        return
+    }
+    let dest_idx = dty_i32.to_u64() * 16u64 + dtx_i32.to_u64()
+    if g.room_tiles[dest_idx] != TileKind.Floor.to_u8() {
+        g.dungeon.block_push_frames = 0u8
+        g.dungeon.block_push_dir = 255u8
+        return
+    }
+
+    let wd_u8 = want_dir.to_u8()
+    if g.dungeon.block_push_dir == wd_u8 {
+        if g.dungeon.block_push_frames < 255u8 {
+            g.dungeon.block_push_frames += 1u8
+        }
+    } else {
+        g.dungeon.block_push_dir = wd_u8
+        g.dungeon.block_push_frames = 1u8
+    }
+    if g.dungeon.block_push_frames < DUNGEON_PUSH_BLOCK_FRAMES {
+        return
+    }
+
+    // Slide block 1 metatile in place (One Placement, Two Layers; transient per room visit!)
+    let old_tx = g.dungeon.block_tx
+    let old_ty = g.dungeon.block_ty
+    let old_idx = old_ty.to_u64() * 16u64 + old_tx.to_u64()
+    let desc = dungeon_room_desc(g.session.quest, g.room.dungeon_id, g.room.screen_id)
+    let reveal_stair = (desc.flags & DROOM_FLAG_STAIR_BY_PUSH) != 0u8 && !(desc.stair_kind is .None)
+
+    if reveal_stair && g.dungeon.stairs_tx == old_tx && g.dungeon.stairs_ty == old_ty {
+        g.room_tiles[old_idx] = TileKind.Stairs.to_u8()
+        g.dungeon.stairs_revealed = true
+    } else {
+        g.room_tiles[old_idx] = TileKind.Floor.to_u8()
+    }
+    g.room_tiles[dest_idx] = TileKind.PushBlock.to_u8()
+    g.dungeon.block_tx = dtx_i32.to_u8()
+    g.dungeon.block_ty = dty_i32.to_u8()
+    g.dungeon.block_pushed = true
+    g.dungeon.block_push_frames = 0u8
+    g.dungeon.block_push_dir = 255u8
+
+    if g.dungeon.shutter_cond == SHUTTER_COND_PUSH_BLOCK {
+        dungeon_open_room_shutters(mut g)
+    }
+    if reveal_stair && !g.dungeon.stairs_revealed && g.dungeon.stairs_tx < 16u8 && g.dungeon.stairs_ty < 11u8 {
+        let s_idx = g.dungeon.stairs_ty.to_u64() * 16u64 + g.dungeon.stairs_tx.to_u64()
+        g.room_tiles[s_idx] = TileKind.Stairs.to_u8()
+        g.dungeon.stairs_revealed = true
+    }
+    audio_trigger_sfx(mut g, .SecretChime)
+}
+
+// =========================================================================
+// 6. All 5 Locked Public M4 Integration Seams (@budget(max_heap_allocs: 0))
+// =========================================================================
+
+/// M4 Hook 1: Called when the last killable enemy in a dungeon room dies.
+pub fn dungeon_on_room_enemies_cleared(mut g: GameState) {
+    if !(g.flow.mode is .Dungeon) || g.room.dungeon_id < 1u8 || g.room.dungeon_id > 9u8 {
+        return
+    }
+    deactivate_killable_enemies(mut g)
+    if g.room.screen_initial_enemies == 0u8 {
+        g.room.screen_initial_enemies = 1u8
+    }
+    g.room.room_cleared = true
+    g.dungeon.enemies_cleared = true
+    record_screen_exit(mut g, g.room.dungeon_id, g.room.screen_id, 0u8, g.room.screen_initial_enemies)
+    if g.dungeon.shutter_cond == SHUTTER_COND_CLEAR_ENEMIES {
+        dungeon_open_room_shutters(mut g)
+    }
+    let di = dg_save_idx(g.room.dungeon_id)
+    let desc = dungeon_room_desc(g.session.quest, g.room.dungeon_id, g.room.screen_id)
+    if !g.dungeon.room_pickup_spawned && !g.working_slot[0u64].dungeons[di].is_room_item_taken(g.room.screen_id) {
+        let should_spawn = ((desc.pickup is .SmallKeyClear) && !(desc.special is .RupeeBoss))
+            || ((desc.pickup is .MajorItem) && (desc.flags & DROOM_FLAG_PICKUP_CLEAR) != 0u8)
+        if should_spawn {
+            g.dungeon.room_pickup_spawned = true
+            audio_trigger_sfx(mut g, .SecretChime)
+        }
+    }
+}
+
+/// M4 Hook 2: Called when a Dungeon Boss (L1..L8) or Ganon (L9) is defeated.
+pub fn dungeon_on_boss_defeated(mut g: GameState) {
+    if !(g.flow.mode is .Dungeon) || g.room.dungeon_id < 1u8 || g.room.dungeon_id > 9u8 {
+        return
+    }
+    let di = dg_save_idx(g.room.dungeon_id)
+    g.working_slot[0u64].dungeons[di].boss_defeated = 1u8
+    deactivate_killable_enemies(mut g)
+    g.room.room_cleared = true
+    g.dungeon.enemies_cleared = true
+
+    if g.room.dungeon_id <= 8u8 {
+        dungeon_open_room_shutters(mut g)
+        if (g.working_slot[0u64].dungeons[di].item_flags & DFLAG_BOSS_HC_TAKEN) == 0u16 {
+            g.dungeon.room_pickup_item = .HeartContainer
+            g.dungeon.room_pickup_spawned = true
+        }
+    } else {
+        if (g.session.triforce_mask & TRIFORCE_POWER_BIT) == 0u16 {
+            g.dungeon.room_pickup_item = .TriforcePower
+            g.dungeon.room_pickup_spawned = true
+        }
+    }
+    audio_trigger_sfx(mut g, .SecretChime)
+}
+
+/// M4 Hook 3: Called when Triforce Shard (L1..L8) or Triforce of Power (L9) is collected.
+pub fn dungeon_on_triforce_taken(mut g: GameState) {
+    if g.room.dungeon_id < 1u8 || g.room.dungeon_id > 9u8 {
+        return
+    }
+    let di = dg_save_idx(g.room.dungeon_id)
+    g.dungeon.room_pickup_spawned = false
+
+    if g.room.dungeon_id <= 8u8 {
+        let tbit = 1u16 << (g.room.dungeon_id - 1u8).to_u16()
+        g.session.triforce_mask |= tbit
+        g.working_slot[0u64].dungeons[di].triforce_taken = 1u8
+        g.working_slot[0u64].dungeons[di].mark_room_item_taken(g.room.screen_id)
+        g.player.hp_half = g.player.max_hp_half
+        g.player.dmg_frac = 0u8
+        g.player.sword_cursed_perm = false
+        g.player.sword_curse_timer = 0u16
+        g.dungeon.triforce_fanfare_timer = TRIFORCE_FANFARE_FRAMES
+        audio_trigger_sfx(mut g, .SecretChime)
+    } else {
+        g.session.triforce_mask |= TRIFORCE_POWER_BIT
+        g.working_slot[0u64].dungeons[di].triforce_taken = 1u8
+        g.working_slot[0u64].dungeons[di].mark_room_item_taken(g.room.screen_id)
+        dungeon_open_room_shutters(mut g)
+        audio_trigger_sfx(mut g, .SecretChime)
+    }
+}
+
+/// M4 Hook 4: Called when Link slashes a Dungeon Old Man (Edge Case #16 torch fireball retaliation).
+pub fn dungeon_on_npc_slashed(mut g: GameState) -> bool {
+    if !(g.flow.mode is .Dungeon) {
+        return false
+    }
+    let is_old_man = g.dungeon.npc_kind is .HintOldMan | .L9GateOldMan | .BombUpgrade | .Q2Mugger
+    if !is_old_man {
+        return false
+    }
+    if !g.dungeon.old_man_retaliating {
+        g.dungeon.old_man_retaliating = true
+        g.dungeon.torch_fire_timer = DG_TORCH_FIRE_INIT_DELAY
+        g.dungeon.torch_fire_side = 0u8
+        audio_trigger_sfx(mut g, .CandleFlame)
+    }
+    true
+}
+
+/// M4 Hook 5: Illuminates a dark dungeon room (Candle or Book+Rod fire) until room exit.
+pub fn dungeon_light_room(mut g: GameState) -> bool {
+    if !(g.flow.mode is .Dungeon) || !g.room.is_dark {
+        return false
+    }
+    if g.room.is_lit {
+        return false
+    }
+    g.room.is_lit = true
+    true
+}
+
+// =========================================================================
+// 7. Feature #22 Dungeon NPCs & Upgrades (Hungry Goriya, Bomb+4, Q2 Mugger)
+// =========================================================================
+
+/// Permanently feeds Food to Hungry Goriya, safely re-equips B, opens shutter, persists in SRAM.
+pub fn dungeon_feed_goriya(mut g: GameState) -> bool {
+    if !(g.flow.mode is .Dungeon)
+        || !(g.dungeon.npc_kind is .HungryGoriya)
+        || g.dungeon.npc_resolved
+        || (g.session.b_items_bitmask & BITEM_BIT_FOOD) == 0u8
+    {
+        return false
+    }
+    let di = dg_save_idx(g.room.dungeon_id)
+    g.session.b_items_bitmask &= ~BITEM_BIT_FOOD
+    dg_reequip_b_if_unowned(mut g)
+    g.working_slot[0u64].dungeons[di].item_flags |= DFLAG_GORIYA_FED
+    g.working_slot[0u64].dungeons[di].mark_room_item_taken(g.room.screen_id)
+    g.dungeon.npc_kind = .None
+    g.dungeon.npc_resolved = true
+    g.room_tiles[4u64 * 16u64 + 7u64] = TileKind.Floor.to_u8()
+    g.room_tiles[4u64 * 16u64 + 8u64] = TileKind.Floor.to_u8()
+    dungeon_open_room_shutters(mut g)
+    audio_trigger_sfx(mut g, .SecretChime)
+    true
+}
+
+/// Purchases +4 Bomb Capacity Upgrade (100R, 8->12->16 cap + refill).
+pub fn dungeon_try_buy_bomb_upgrade(mut g: GameState) -> bool {
+    if !(g.flow.mode is .Dungeon)
+        || !(g.dungeon.npc_kind is .BombUpgrade)
+        || g.dungeon.npc_resolved
+        || effective_rupees(g) < PRICE_BOMB_UPGRADE
+    {
+        return false
+    }
+    let di = dg_save_idx(g.room.dungeon_id)
+    queue_rupee_delta(mut g, -(PRICE_BOMB_UPGRADE.to_i16()))
+    if g.session.max_bombs < BOMBS_CAP_UPGRADE1 {
+        g.session.max_bombs = BOMBS_CAP_UPGRADE1
+    } else {
+        g.session.max_bombs = BOMBS_CAP_UPGRADE2
+    }
+    g.session.bombs = g.session.max_bombs
+    g.session.b_items_bitmask |= BITEM_BIT_BOMB
+    dg_auto_equip_b_if_empty(mut g, 2u8)
+
+    g.working_slot[0u64].dungeons[di].item_flags |= DFLAG_BOMB_UPGRADE_TAKEN
+    g.working_slot[0u64].dungeons[di].mark_room_item_taken(g.room.screen_id)
+    g.dungeon.npc_kind = .None
+    g.dungeon.npc_resolved = true
+    g.dungeon.choice_active = [false, false]
+    g.room_tiles[4u64 * 16u64 + 7u64] = TileKind.Floor.to_u8()
+    g.room_tiles[4u64 * 16u64 + 8u64] = TileKind.Floor.to_u8()
+    audio_trigger_sfx(mut g, .SecretChime)
+    true
+}
+
+/// Pays Q2 Mugger: either 50R (`pay_life == false`) OR -1 Heart Container (`pay_life == true`).
+/// HARD GUARD: -1 HC strictly requires max_hp_half >= 8 so max_hp_half NEVER drops below 6 (3 HC)!
+pub fn dungeon_pay_mugger(mut g: GameState, pay_life: bool) -> bool {
+    if !(g.flow.mode is .Dungeon)
+        || !(g.dungeon.npc_kind is .Q2Mugger)
+        || g.dungeon.npc_resolved
+    {
+        return false
+    }
+    if pay_life {
+        if g.player.max_hp_half < MUGGER_MIN_HP_BEFORE_PAY {
+            return false
+        }
+        g.player.max_hp_half -= 2u8
+        if g.player.hp_half > g.player.max_hp_half {
+            g.player.hp_half = g.player.max_hp_half
+        }
+    } else {
+        if effective_rupees(g) < PRICE_MUGGER_MONEY {
+            return false
+        }
+        queue_rupee_delta(mut g, -(PRICE_MUGGER_MONEY.to_i16()))
+    }
+
+    let di = dg_save_idx(g.room.dungeon_id)
+    let mbit = if g.dungeon.npc_param == 0u8 { DFLAG_MUGGER0_PAID } else { DFLAG_MUGGER1_PAID }
+    g.working_slot[0u64].dungeons[di].item_flags |= mbit
+    g.working_slot[0u64].dungeons[di].mark_room_item_taken(g.room.screen_id)
+    g.dungeon.npc_kind = .None
+    g.dungeon.npc_resolved = true
+    g.dungeon.choice_active = [false, false]
+    g.room_tiles[4u64 * 16u64 + 7u64] = TileKind.Floor.to_u8()
+    g.room_tiles[4u64 * 16u64 + 8u64] = TileKind.Floor.to_u8()
+    dungeon_open_room_shutters(mut g)
+    audio_trigger_sfx(mut g, .SecretChime)
+    true
+}
+
+// =========================================================================
+// 8. Side-View Basement Item Rooms & 2-Ladder Underground Tunnels (Mode 9)
+// =========================================================================
+
+/// Enters GameMode.Basement (9) from a dungeon room Stairs tile (Item Room or 2-Ladder Tunnel).
+pub fn enter_dungeon_basement(mut g: GameState, desc: DungeonRoomDesc) {
+    if desc.stair_kind is .None {
+        return
+    }
+    let di = dg_save_idx(g.room.dungeon_id)
+    let meta = dungeon_meta(g.session.quest, g.room.dungeon_id)
+    let cur_room = g.room.screen_id
+
+    if g.room.room_cleared || g.dungeon.enemies_cleared || g.room.screen_initial_enemies > 0u8 || g.room.active_enemies > 0u8 {
+        let rem = if g.room.room_cleared || g.dungeon.enemies_cleared { 0u8 } else { g.room.active_enemies }
+        let init = if g.room.screen_initial_enemies > 0u8 {
+            g.room.screen_initial_enemies
+        } else if g.room.active_enemies > 0u8 {
+            g.room.active_enemies
+        } else {
+            1u8
+        }
+        record_screen_exit(mut g, g.room.dungeon_id, cur_room, rem, init)
+    }
+
+    clear_combat_entities(mut g)
+    flush_rupee_tick(mut g)
+    g.player.clock_active = false
+    g.player.candle_used_on_screen = false
+    g.player.knockback_frames = 0u8
+    g.player.on_ladder = false
+    g.player.on_raft = false
+    g.player.use_item_timer = 0u8
+    g.player.attack_timer = 0u8
+    g.room.is_dark = false
+    g.room.is_lit = false
+    g.dungeon.old_man_retaliating = false
+    g.dungeon.torch_fire_timer = 0u8
+    g.dungeon.basement_return_room = cur_room
+    g.dungeon.basement_grace_frames = BASEMENT_GRACE_FRAMES
+    g.dungeon.fanfare_timer = 0u8
+
+    let two_ladders = false
+    let spawn_x = BASEMENT_LADDER_L_X
+
+    match desc.stair_kind {
+        .BasementItem => {
+            let item: ItemId = match ItemId.from_u8(desc.stair_target) {
+                .Some(it) => it
+                .None => .None
+            }
+            let fbit: u16 = if item == meta.primary_item {
+                DFLAG_PRIMARY_ITEM_TAKEN
+            } else if item == meta.secondary_item {
+                DFLAG_SECONDARY_ITEM_TAKEN
+            } else {
+                0u16
+            }
+            let d_save = g.working_slot[0u64].dungeons[di]
+            let taken = d_save.is_room_item_taken(cur_room)
+                || (fbit != 0u16 && (d_save.item_flags & fbit) != 0u16)
+            g.dungeon.basement_kind = BASEMENT_KIND_ITEM
+            g.dungeon.basement_item = item
+            g.dungeon.basement_flag_bit = fbit
+            g.dungeon.basement_item_taken = taken
+            g.dungeon.tunnel_room_a = cur_room
+            g.dungeon.tunnel_room_b = 255u8
+        }
+        .TunnelBidirectional => {
+            two_ladders = true
+            let dst = desc.stair_target
+            g.dungeon.basement_kind = BASEMENT_KIND_TUNNEL_BIDIR
+            g.dungeon.basement_item = .None
+            g.dungeon.basement_item_taken = true
+            if cur_room <= dst {
+                g.dungeon.tunnel_room_a = cur_room
+                g.dungeon.tunnel_room_b = dst
+                spawn_x = BASEMENT_LADDER_L_X
+            } else {
+                g.dungeon.tunnel_room_a = dst
+                g.dungeon.tunnel_room_b = cur_room
+                spawn_x = BASEMENT_LADDER_R_X
+            }
+        }
+        .TunnelOneWay => {
+            two_ladders = true
+            g.dungeon.basement_kind = BASEMENT_KIND_TUNNEL_ONEWAY
+            g.dungeon.basement_item = .None
+            g.dungeon.basement_item_taken = true
+            g.dungeon.tunnel_room_a = cur_room
+            g.dungeon.tunnel_room_b = desc.stair_target
+            spawn_x = BASEMENT_LADDER_L_X
+        }
+        .None => {
+            return
+        }
+    }
+
+    materialize_basement_tiles(two_ladders, mut g.room_tiles.view_of_mut())
+    g.flow.mode = .Basement
+    g.player.set_pos_px(spawn_x, BASEMENT_ENTRY_Y)
+    g.player.dir = .Down
+    g.player.prev_move_dir = .Down
+    g.player.moving = false
+    audio_trigger_sfx(mut g, .Stairs)
+}
+
+priv fn dg_pick_safe_return_tile(tiles: [u8], stx: u8, sty: u8, pref_tx: u8, pref_ty: u8) -> (i32, i32) {
+    let stairs_id = TileKind.Stairs.to_u8()
+    if pref_tx >= 2u8 && pref_tx <= 13u8 && pref_ty >= 2u8 && pref_ty <= 8u8 {
+        let px = pref_tx.to_i32() * 16i32
+        let py = PLAYFIELD_Y_I32 + pref_ty.to_i32() * 16i32
+        if tiles[pref_ty.to_u64() * 16u64 + pref_tx.to_u64()] != stairs_id
+            && !collides_terrain(tiles, px, py)
+        {
+            return (px, py)
+        }
+    }
+    // Check 4 cardinal neighbors of stairs (S, W, E, N)
+    let offs_x: [i32; 4] = [0i32, -1i32, 1i32, 0i32]
+    let offs_y: [i32; 4] = [1i32, 0i32, 0i32, -1i32]
+    if stx < 16u8 && sty < 11u8 {
+        for k in 0u64..4u64 {
+            let cx = stx.to_i32() + offs_x[k]
+            let cy = sty.to_i32() + offs_y[k]
+            if cx >= 2i32 && cx <= 13i32 && cy >= 2i32 && cy <= 8i32 {
+                let px = cx * 16i32
+                let py = PLAYFIELD_Y_I32 + cy * 16i32
+                if tiles[cy.to_u64() * 16u64 + cx.to_u64()] != stairs_id
+                    && !collides_terrain(tiles, px, py)
+                {
+                    return (px, py)
+                }
+            }
+        }
+    }
+    // Fallback: safe inner center (7, 5)
+    (112i32, PLAYFIELD_Y_I32 + 80i32)
+}
+
+/// Exits GameMode.Basement back into GameMode.Dungeon in `dest_room` on a verified dry non-stairs tile.
+pub fn exit_dungeon_basement(mut g: GameState, dest_room: u8) {
+    let lv = if g.room.dungeon_id >= 1u8 && g.room.dungeon_id <= 9u8 { g.room.dungeon_id } else { 1u8 }
+    let meta = dungeon_meta(g.session.quest, lv)
+    let room_id = if dest_room < 64u8 && (meta.room_mask & (1u64 << dest_room.to_u64())) != 0u64 {
+        dest_room
+    } else {
+        g.dungeon.basement_return_room
+    }
+
+    let returning_same_room = g.dungeon.basement_kind == BASEMENT_KIND_ITEM
+        && room_id == g.dungeon.basement_return_room
+    let saved_entry_dir = g.dungeon.entry_dir
+
+    clear_combat_entities(mut g)
+    g.player.candle_used_on_screen = false
+    g.player.clock_active = false
+    g.player.knockback_frames = 0u8
+    g.player.on_ladder = false
+    g.player.use_item_timer = 0u8
+    g.player.attack_timer = 0u8
+    g.flow.mode = .Dungeon
+    g.room.screen_id = room_id
+    g.dungeon.entry_dir = saved_entry_dir
+    g.dungeon.entry_door_held_open = false
+    g.dungeon.basement_kind = BASEMENT_KIND_NONE
+    load_dungeon_room(mut g, lv, room_id)
+
+    let desc = dungeon_room_desc(g.session.quest, lv, room_id)
+    let has_unslain_hist = match lookup_screen_enemies(g, lv, room_id) {
+        .Some(e) => !e.cleared_all && e.remaining_count > 0u8
+        .None => false
+    }
+    if returning_same_room
+        && !g.dungeon.shutters_open
+        && g.dungeon.shutter_cond == SHUTTER_COND_CLEAR_ENEMIES
+        && !has_unslain_hist
+        && g.room.active_enemies == 0u8
+        && g.room.screen_initial_enemies == 0u8
+    {
+        let eside = saved_entry_dir.opposite()
+        let ei = eside.to_u8().to_u64()
+        if desc.doors[ei] is .Shutter {
+            g.room.doors[ei] = .Open
+            dungeon_stamp_door(mut g.room_tiles.view_of_mut(), eside, .Open)
+        }
+    }
+
+    let (rx, ry) = if desc.stair_kind is .None {
+        dg_pick_safe_return_tile(g.room_tiles.view_of(), 255u8, 255u8, 7u8, 5u8)
+    } else {
+        dg_pick_safe_return_tile(
+            g.room_tiles.view_of(),
+            g.dungeon.stairs_tx,
+            g.dungeon.stairs_ty,
+            g.dungeon.stairs_ret_tx,
+            g.dungeon.stairs_ret_ty,
+        )
+    }
+    g.player.set_pos_px(rx, ry)
+    g.player.dir = .Down
+    g.player.prev_move_dir = .Down
+    g.player.moving = false
+    g.dungeon.stairs_grace_frames = DUNGEON_STAIRS_GRACE_FRAMES
+    audio_trigger_sfx(mut g, .Stairs)
+}
+
+/// Authentic side-view ladder & walkway movement + one-time Basement item pickup.
+pub fn step_basement(mut g: GameState) {
+    if !(g.flow.mode is .Basement) {
+        return
+    }
+    if g.player.iframes > 0u16 {
+        g.player.iframes -= 1u16
+    }
+    if g.dungeon.basement_grace_frames > 0u8 {
+        g.dungeon.basement_grace_frames -= 1u8
+    }
+    if g.dungeon.fanfare_timer > 0u8 {
+        g.dungeon.fanfare_timer -= 1u8
+        g.player.moving = false
+        return
+    }
+
+    let has_right = g.dungeon.basement_kind == BASEMENT_KIND_TUNNEL_BIDIR
+        || g.dungeon.basement_kind == BASEMENT_KIND_TUNNEL_ONEWAY
+
+    let want_opt = g.input.dpad_direction(g.player.dir)
+    if want_opt is .Some(want_dir) {
+        let px = g.player.x_px()
+        let py = g.player.y_px()
+        let near_left = dg_abs_i32(px - BASEMENT_LADDER_L_X) <= 8i32
+        let near_right = has_right && dg_abs_i32(px - BASEMENT_LADDER_R_X) <= 8i32
+
+        match want_dir {
+            .Up | .Down => {
+                if near_left || near_right {
+                    let lx = if near_left { BASEMENT_LADDER_L_X } else { BASEMENT_LADDER_R_X }
+                    g.player.x_fp = lx << FP_SHIFT
+                    let ny_fp = dg_clamp_i32(
+                        g.player.y_fp + want_dir.dy() * LINK_SPEED_FP,
+                        BASEMENT_TOP_Y << FP_SHIFT,
+                        BASEMENT_FLOOR_Y << FP_SHIFT,
+                    )
+                    g.player.y_fp = ny_fp
+                    g.player.dir = .Up
+                    g.player.moving = true
+                    g.player.walk_anim = g.player.walk_anim.wrapping_add(1u8)
+                    g.player.walk_frame = (g.player.walk_anim >> 3u8) & 1u8
+
+                    if (want_dir is .Up) && g.dungeon.basement_grace_frames == 0u8
+                        && g.player.y_px() <= BASEMENT_EXIT_Y
+                    {
+                        let dest = if has_right && near_right {
+                            g.dungeon.tunnel_room_b
+                        } else if has_right {
+                            g.dungeon.tunnel_room_a
+                        } else {
+                            g.dungeon.basement_return_room
+                        }
+                        exit_dungeon_basement(mut g, dest)
+                        return
+                    }
+                } else {
+                    g.player.moving = false
+                }
+            }
+            .Left | .Right => {
+                if py >= BASEMENT_FLOOR_Y - 2i32 {
+                    g.player.y_fp = BASEMENT_FLOOR_Y << FP_SHIFT
+                    let nx_fp = dg_clamp_i32(
+                        g.player.x_fp + want_dir.dx() * LINK_SPEED_FP,
+                        BASEMENT_LADDER_L_X << FP_SHIFT,
+                        BASEMENT_LADDER_R_X << FP_SHIFT,
+                    )
+                    g.player.x_fp = nx_fp
+                    g.player.dir = want_dir
+                    g.player.moving = true
+                    g.player.walk_anim = g.player.walk_anim.wrapping_add(1u8)
+                    g.player.walk_frame = (g.player.walk_anim >> 3u8) & 1u8
+                } else {
+                    g.player.moving = false
+                }
+            }
+        }
+    } else {
+        g.player.moving = false
+    }
+
+    // One-time Basement item pedestal pickup at (120, 176)
+    if g.dungeon.basement_kind == BASEMENT_KIND_ITEM
+        && !g.dungeon.basement_item_taken
+        && !(g.dungeon.basement_item is .None)
+    {
+        if dg_abs_i32(g.player.x_px() - BASEMENT_ITEM_X) <= 10i32
+            && dg_abs_i32(g.player.y_px() - BASEMENT_ITEM_Y) <= 10i32
+        {
+            let di = dg_save_idx(g.room.dungeon_id)
+            dungeon_grant_item(mut g, g.dungeon.basement_item)
+            g.dungeon.basement_item_taken = true
+            g.working_slot[0u64].dungeons[di].mark_room_item_taken(g.dungeon.basement_return_room)
+            g.working_slot[0u64].dungeons[di].item_flags |= g.dungeon.basement_flag_bit
+            g.dungeon.fanfare_timer = ITEM_FANFARE_FRAMES
+            audio_trigger_sfx(mut g, .SecretChime)
+        }
+    }
+}
+
+// =========================================================================
+// 9. Per-Frame Dungeon Gameplay Step (A/B Items, Projectiles, Torches,
+//    10-Rupee Bosses, Floor Pickups, NPC Choices & Stairs)
+// =========================================================================
+
+// M4 Note: Unified A-button Sword/Beam and all 8 B-items live in items.blood & combat.blood.
+
+priv fn step_dungeon_torch_retaliation(mut g: GameState) {
+    if !g.dungeon.old_man_retaliating {
+        return
+    }
+    if g.dungeon.torch_fire_timer > 0u8 {
+        g.dungeon.torch_fire_timer -= 1u8
+        return
+    }
+    g.dungeon.torch_fire_timer = DG_TORCH_FIRE_INTERVAL
+    let tx = if g.dungeon.torch_fire_side == 0u8 { DG_TORCH_L_X } else { DG_TORCH_R_X }
+    let ty = DG_TORCH_Y
+    g.dungeon.torch_fire_side = 1u8 - g.dungeon.torch_fire_side
+
+    let dx = (g.player.x_px() + 8i32) - (tx + 8i32)
+    let dy = (g.player.y_px() + 8i32) - (ty + 8i32)
+    let adx = dg_abs_i32(dx)
+    let ady = dg_abs_i32(dy)
+    let denom = if adx > ady { adx } else { ady }
+    let safe_denom = if denom < 1i32 { 1i32 } else { denom }
+    let vx = ((dx * DG_TORCH_FIRE_SPEED_FP) / safe_denom).to_i16()
+    let vy = ((dy * DG_TORCH_FIRE_SPEED_FP) / safe_denom).to_i16()
+
+    let fb = ProjectileSlot {
+        active: true
+        kind: .BossFireballUnblockable
+        from_player: false
+        dir: .Down
+        x_fp: tx << FP_SHIFT
+        y_fp: ty << FP_SHIFT
+        vx_fp: vx
+        vy_fp: vy
+        timer: 180u16
+        state: 0u8
+        damage: 1u8
+        aux: 0u16
+        pad: 0u16
+    }
+    let _ = dg_spawn_projectile(mut g, fb)
+}
+
+// M4 Note: Unified projectile simulation lives in items.blood & combat.blood.
+
+priv fn step_dungeon_rupee_boss(mut g: GameState) {
+    if g.dungeon.rupee_boss_mask == 0u16 {
+        return
+    }
+    let lx = g.player.x_px() + 8i32
+    let ly = g.player.y_px() + 10i32
+
+    for k in 0u16..10u16 {
+        let bit = 1u16 << k
+        if (g.dungeon.rupee_boss_mask & bit) == 0u16 {
+            continue
+        }
+        let rx = RUPEE_BOSS_DIAMOND_XY[k.to_u64() * 2u64].to_i32() * 16i32 + 8i32
+        let ry = PLAYFIELD_Y_I32 + RUPEE_BOSS_DIAMOND_XY[k.to_u64() * 2u64 + 1u64].to_i32() * 16i32 + 8i32
+        if dg_abs_i32(lx - rx) <= 10i32 && dg_abs_i32(ly - ry) <= 10i32 {
+            g.dungeon.rupee_boss_mask &= ~bit
+            queue_rupee_delta(mut g, 1i16)
+            audio_trigger_sfx(mut g, .PickupRupee)
+
+            if g.dungeon.rupee_boss_mask == 0u16 {
+                let di = dg_save_idx(g.room.dungeon_id)
+                g.working_slot[0u64].dungeons[di].item_flags |= DFLAG_RUPEE_BOSS_DONE
+                if g.dungeon.shutter_cond == SHUTTER_COND_RUPEE_BOSS {
+                    dungeon_open_room_shutters(mut g)
+                }
+                if !(g.dungeon.room_pickup_item is .None)
+                    && !g.working_slot[0u64].dungeons[di].is_room_item_taken(g.room.screen_id)
+                {
+                    g.dungeon.room_pickup_spawned = true
+                } else {
+                    g.working_slot[0u64].dungeons[di].mark_room_item_taken(g.room.screen_id)
+                }
+                audio_trigger_sfx(mut g, .SecretChime)
+            }
+            return
+        }
+    }
+}
+
+priv fn step_dungeon_pickups_and_npcs(mut g: GameState) {
+    let lx = g.player.x_px() + 8i32
+    let ly = g.player.y_px() + 10i32
+
+    // 1. Active floor/clear pickup (Key, Map, Compass, MajorItem, Boss HC, Triforce)
+    if g.dungeon.room_pickup_spawned && !(g.dungeon.room_pickup_item is .None) {
+        let px = g.dungeon.room_pickup_tx.to_i32() * 16i32 + 8i32
+        let py = PLAYFIELD_Y_I32 + g.dungeon.room_pickup_ty.to_i32() * 16i32 + 8i32
+        if dg_abs_i32(lx - px) <= 10i32 && dg_abs_i32(ly - py) <= 10i32 {
+            let item = g.dungeon.room_pickup_item
+            if item is .TriforceShard | .TriforcePower {
+                dungeon_on_triforce_taken(mut g)
+                return
+            }
+            let di = dg_save_idx(g.room.dungeon_id)
+            let meta = dungeon_meta(g.session.quest, g.room.dungeon_id)
+            dungeon_grant_item(mut g, item)
+            g.dungeon.room_pickup_spawned = false
+            g.working_slot[0u64].dungeons[di].mark_room_item_taken(g.room.screen_id)
+            if item is .HeartContainer {
+                g.working_slot[0u64].dungeons[di].item_flags |= DFLAG_BOSS_HC_TAKEN
+            } else if item == meta.primary_item {
+                g.working_slot[0u64].dungeons[di].item_flags |= DFLAG_PRIMARY_ITEM_TAKEN
+            } else if item == meta.secondary_item {
+                g.working_slot[0u64].dungeons[di].item_flags |= DFLAG_SECONDARY_ITEM_TAKEN
+            }
+            let sfx: SfxId = match item {
+                .Key => .PickupHeartKey
+                .DungeonMap | .Compass => .PickupItemSmall
+                _ => .SecretChime
+            }
+            audio_trigger_sfx(mut g, sfx)
+            return
+        }
+    }
+
+    // 2. Bomb+4 Upgrade pedestal at (120, 160)
+    if (g.dungeon.npc_kind is .BombUpgrade) && !g.dungeon.npc_resolved && g.dungeon.choice_active[0u64] {
+        if dg_abs_i32(lx - (DG_NPC_SLOT_C_X + 8i32)) <= 10i32
+            && dg_abs_i32(ly - (DG_NPC_SLOT_Y + 8i32)) <= 10i32
+        {
+            let _ = dungeon_try_buy_bomb_upgrade(mut g)
+            return
+        }
+    }
+
+    // 3. Q2 Mugger Left (50R at x=80) & Right (-1 HC at x=160)
+    if (g.dungeon.npc_kind is .Q2Mugger) && !g.dungeon.npc_resolved {
+        if g.dungeon.choice_active[0u64]
+            && dg_abs_i32(lx - (DG_NPC_SLOT_L_X + 8i32)) <= 10i32
+            && dg_abs_i32(ly - (DG_NPC_SLOT_Y + 8i32)) <= 10i32
+        {
+            let _ = dungeon_pay_mugger(mut g, false)
+            return
+        }
+        if g.dungeon.choice_active[1u64]
+            && dg_abs_i32(lx - (DG_NPC_SLOT_R_X + 8i32)) <= 10i32
+            && dg_abs_i32(ly - (DG_NPC_SLOT_Y + 8i32)) <= 10i32
+        {
+            let _ = dungeon_pay_mugger(mut g, true)
+            return
+        }
+    }
+
+    // 4. Princess Zelda rescue touch in L9 ZeldaRoom (r03)
+    if g.dungeon.npc_kind is .PrincessZelda {
+        if dg_abs_i32(lx - 128i32) <= 14i32 && dg_abs_i32(ly - 136i32) <= 14i32 {
+            trigger_ending(mut g)
+            return
+        }
+    }
+}
+
+priv fn step_dungeon_stairs_entry(mut g: GameState) {
+    if g.dungeon.stairs_grace_frames > 0u8 {
+        g.dungeon.stairs_grace_frames -= 1u8
+        return
+    }
+    if !g.dungeon.stairs_revealed || g.dungeon.stairs_tx >= 16u8 || g.dungeon.stairs_ty >= 11u8 {
+        return
+    }
+    let idx = g.dungeon.stairs_ty.to_u64() * 16u64 + g.dungeon.stairs_tx.to_u64()
+    if g.room_tiles[idx] != TileKind.Stairs.to_u8() {
+        return
+    }
+    let sx = g.dungeon.stairs_tx.to_i32() * 16i32 + 8i32
+    let sy = PLAYFIELD_Y_I32 + g.dungeon.stairs_ty.to_i32() * 16i32 + 8i32
+    let lx = g.player.x_px() + 8i32
+    let ly = g.player.y_px() + 12i32
+    if dg_abs_i32(lx - sx) <= 7i32 && dg_abs_i32(ly - sy) <= 7i32 {
+        let desc = dungeon_room_desc(g.session.quest, g.room.dungeon_id, g.room.screen_id)
+        if !(desc.stair_kind is .None) {
+            enter_dungeon_basement(mut g, desc)
+        }
+    }
+}
+
+/// Steps the Triforce Shard fanfare countdown and warps Link cleanly to the Overworld upon completion.
+pub fn step_dungeon_triforce_fanfare(mut g: GameState) {
+    if g.dungeon.triforce_fanfare_timer == 0u8 {
+        return
+    }
+    g.dungeon.triforce_fanfare_timer -= 1u8
+    if g.dungeon.triforce_fanfare_timer == 0u8 {
+        dungeon_exit_to_overworld(mut g)
+    }
+}
+
+/// Top-level per-frame Dungeon gameplay tick (runs strictly AFTER step_player_gameplay clamp).
+pub fn step_dungeon(mut g: GameState) {
+    if !(g.flow.mode is .Dungeon) || g.room.dungeon_id < 1u8 || g.room.dungeon_id > 9u8 {
+        return
+    }
+    if g.player.autowalk_fp == 0i32 {
+        dungeon_sync_enemy_shutters(mut g)
+    }
+    if g.dungeon.entry_grace_frames > 0u8 {
+        g.dungeon.entry_grace_frames -= 1u8
+    }
+    if !(g.dungeon.npc_kind is .None) && g.dungeon.npc_text_chars < 120u8 {
+        g.dungeon.npc_text_chars += 1u8
+    }
+
+    step_dungeon_torch_retaliation(mut g)
+    step_combat_frame(mut g)
+    if !(g.flow.mode is .Dungeon) {
+        return
+    }
+    step_dungeon_rupee_boss(mut g)
+    step_dungeon_pickups_and_npcs(mut g)
+    if !(g.flow.mode is .Dungeon) {
+        return
+    }
+    step_dungeon_stairs_entry(mut g)
+}

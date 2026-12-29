@@ -1,0 +1,1576 @@
+namespace zelda.core
+
+// --- Test Helpers ---
+
+priv fn press_release(mut g: GameState, btn: u32) {
+    let _ = g.step_frame(btn)
+    let _ = g.step_frame(0u32)
+}
+
+priv fn step_n(mut g: GameState, n: u32, buttons: u32) {
+    for _ in 0u32..n {
+        let _ = g.step_frame(buttons)
+    }
+}
+
+priv fn move_reg_cursor_to(mut g: GameState, target_row: u8, target_col: u8) {
+    let guard: u32 = 0u32
+    while g.flow.reg_row != target_row && guard < 16u32 {
+        press_release(mut g, BTN_DOWN)
+        guard += 1u32
+    }
+    guard = 0u32
+    while g.flow.reg_col != target_col && guard < 32u32 {
+        press_release(mut g, BTN_RIGHT)
+        guard += 1u32
+    }
+    assert g.flow.reg_row == target_row
+    assert g.flow.reg_col == target_col
+}
+
+priv fn register_and_load_slot0(mut g: GameState, name_zelda: bool) {
+    // Title -> FileSelect
+    press_release(mut g, BTN_START)
+    assert g.flow.mode == .FileSelect
+    // Move cursor to row 3 (REGISTER YOUR NAME)
+    while g.flow.file_cursor != 3u8 {
+        press_release(mut g, BTN_DOWN)
+    }
+    press_release(mut g, BTN_A)
+    assert g.flow.mode == .NameRegister
+
+    if name_zelda {
+        // Z=(2,3), E=(0,4), L=(1,0), D=(0,3), A=(0,0)
+        move_reg_cursor_to(mut g, 2u8, 3u8)
+        press_release(mut g, BTN_A)
+        move_reg_cursor_to(mut g, 0u8, 4u8)
+        press_release(mut g, BTN_A)
+        move_reg_cursor_to(mut g, 1u8, 0u8)
+        press_release(mut g, BTN_A)
+        move_reg_cursor_to(mut g, 0u8, 3u8)
+        press_release(mut g, BTN_A)
+        move_reg_cursor_to(mut g, 0u8, 0u8)
+        press_release(mut g, BTN_A)
+    } else {
+        // LINK: L=(1,0), I=(0,8), N=(1,2), K=(0,10)
+        move_reg_cursor_to(mut g, 1u8, 0u8)
+        press_release(mut g, BTN_A)
+        move_reg_cursor_to(mut g, 0u8, 8u8)
+        press_release(mut g, BTN_A)
+        move_reg_cursor_to(mut g, 1u8, 2u8)
+        press_release(mut g, BTN_A)
+        move_reg_cursor_to(mut g, 0u8, 10u8)
+        press_release(mut g, BTN_A)
+    }
+
+    press_release(mut g, BTN_START)
+    assert g.flow.mode == .FileSelect
+    assert g.save.slots[0u64].occupied == 1u8
+
+    // Cursor is placed on slot 0; press START to load gameplay
+    press_release(mut g, BTN_START)
+    assert g.flow.mode == .Overworld
+}
+
+priv fn is_2c02_rgb(r: u8, g_c: u8, b: u8) -> bool {
+    for i in 0u64..PAL_2C02_COUNT {
+        let base = i * 3u64
+        if PAL_2C02[base] == r && PAL_2C02[base + 1u64] == g_c && PAL_2C02[base + 2u64] == b {
+            return true
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn patch_sram_crc(mut buf: [u8]) {
+    let crc = crc32_ieee(buf[0u64..SAVE_CRC_OFF])
+    buf[SAVE_CRC_OFF] = (crc & 0xFFu32).to_u8()
+    buf[SAVE_CRC_OFF + 1u64] = ((crc >> 8u32) & 0xFFu32).to_u8()
+    buf[SAVE_CRC_OFF + 2u64] = ((crc >> 16u32) & 0xFFu32).to_u8()
+    buf[SAVE_CRC_OFF + 3u64] = ((crc >> 24u32) & 0xFFu32).to_u8()
+}
+
+// --- Zero-Alloc @budget Wrapper Functions (MUST stay priv in tests/) ---
+
+@budget(max_heap_allocs: 0)
+priv fn run_hot_loop_zero_alloc(
+    mut g: GameState,
+    mut fb: [u8],
+    mut pcm: [f32],
+    mut tel: [u32],
+    mut sram: [u8],
+) -> u32 {
+    let ok_frames: u32 = 0u32
+    for f in 0u32..120u32 {
+        let btn: u32 = if f < 30u32 {
+            BTN_RIGHT
+        } else if f < 50u32 {
+            BTN_UP
+        } else if f == 50u32 {
+            BTN_START
+        } else if f == 100u32 {
+            BTN_START
+        } else {
+            0u32
+        }
+        let flags = g.step_frame(btn)
+        if (flags & STEP_FLAG_OK) == 0u32 {
+            return 0u32
+        }
+        if g.render_rgba(mut fb) != FRAMEBUFFER_BYTES {
+            return 0u32
+        }
+        let drained = g.drain_audio(mut pcm)
+        if drained != AUDIO_SAMPLES_PER_FRAME {
+            return 0u32
+        }
+        if g.read_telemetry(mut tel) != TELEMETRY_WORDS {
+            return 0u32
+        }
+        if f == 119u32 {
+            if g.export_save(mut sram) != SAVE_RAM_BYTES {
+                return 0u32
+            }
+            if g.load_save(sram) != 1u32 {
+                return 0u32
+            }
+        }
+        ok_frames += 1u32
+    }
+    ok_frames
+}
+
+// =========================================================================
+// Test 1: Constants, Layout Arithmetic, Struct Sizes & Enum Round-Trips
+// =========================================================================
+test "constants_layout_struct_sizes_and_enums" {
+    assert FRAMEBUFFER_BYTES == SCREEN_W * SCREEN_H * RGBA_CHANNELS
+    assert FRAMEBUFFER_BYTES == 245_760u32
+    assert HUD_HEIGHT + PLAYFIELD_H == SCREEN_H
+    assert HUD_OVERSCAN_H + HUD_VISIBLE_H == HUD_HEIGHT
+    assert PLAYFIELD_COLS * METATILE_PX == SCREEN_W
+    assert PLAYFIELD_ROWS * METATILE_PX == PLAYFIELD_H
+    assert SAVE_HEADER_LEN + SAVE_SLOT_COUNT * SAVE_SLOT_LEN + SAVE_RESERVED_LEN + 4u64 == SAVE_RAM_BYTES_U64
+
+    // Enforce stack-safety and 0 blood-lint Copy size bounds
+    assert std.mem.size_of<GameState>() < 1024u64
+    assert std.mem.size_of<SaveData>() <= 64u64
+    assert std.mem.size_of<InputState>() <= 64u64
+    assert std.mem.size_of<SessionProgress>() <= 64u64
+    assert std.mem.size_of<PlayerState>() <= 64u64
+    assert std.mem.size_of<ScrollState>() <= 64u64
+    assert std.mem.size_of<SubscreenState>() <= 64u64
+    assert std.mem.size_of<FlowState>() <= 64u64
+    assert std.mem.size_of<RoomState>() <= 64u64
+    assert std.mem.size_of<ScreenHistoryEntry>() <= 64u64
+    assert std.mem.size_of<EnemySlot>() <= 64u64
+    assert std.mem.size_of<ProjectileSlot>() <= 64u64
+    assert std.mem.size_of<DropSlot>() <= 64u64
+    assert std.mem.size_of<AudioMiniState>() <= 64u64
+    assert std.mem.size_of<DungeonSlotSave>() == 56u64
+
+    // Exhaustive GameMode 0..16 round-trip
+    for v in 0u8..17u8 {
+        let m_opt = GameMode.from_u8(v)
+        assert m_opt.is_some()
+        if m_opt is .Some(m) {
+            assert m.to_u8() == v
+            assert m.to_u32() == v.to_u32()
+        }
+    }
+    assert GameMode.from_u8(17u8).is_none()
+
+    // Exhaustive Direction 0..3 round-trip
+    for v in 0u8..4u8 {
+        let d_opt = Direction.from_u8(v)
+        assert d_opt.is_some()
+        if d_opt is .Some(d) {
+            assert d.to_u8() == v
+            assert d.opposite().opposite() == d
+        }
+    }
+    assert Direction.from_u8(4u8).is_none()
+
+    // Exhaustive TileKind 0..24 round-trip
+    for v in 0u8..25u8 {
+        let t_opt = TileKind.from_u8(v)
+        assert t_opt.is_some()
+        if t_opt is .Some(t) {
+            assert t.to_u8() == v
+        }
+    }
+    assert TileKind.from_u8(25u8).is_none()
+}
+
+// =========================================================================
+// Test 2: Input $4016 Bitmasks, SOCD Sanitizer, Edges & Dual Quick-Save
+// =========================================================================
+test "input_socd_edges_and_quicksave" {
+    assert BTN_A == 0x01u32
+    assert BTN_B == 0x02u32
+    assert BTN_SELECT == 0x04u32
+    assert BTN_START == 0x08u32
+    assert BTN_UP == 0x10u32
+    assert BTN_DOWN == 0x20u32
+    assert BTN_LEFT == 0x40u32
+    assert BTN_RIGHT == 0x80u32
+    assert BTN_QUICKSAVE == 0x0100u32
+
+    assert sanitize_socd(BTN_UP | BTN_DOWN) == 0u32
+    assert sanitize_socd(BTN_LEFT | BTN_RIGHT) == 0u32
+    assert sanitize_socd(0xFFu32) == 0x0Fu32
+    assert sanitize_socd(BTN_UP | BTN_RIGHT | BTN_A) == (BTN_UP | BTN_RIGHT | BTN_A)
+    assert sanitize_socd(BTN_QUICKSAVE) == BTN_QUICKSAVE
+    assert sanitize_socd(0xFFFF_FE00u32) == 0u32
+
+    let inp = InputState {}
+    inp.update(BTN_RIGHT | BTN_QUICKSAVE)
+    assert inp.held(BTN_RIGHT)
+    assert inp.just_pressed(BTN_RIGHT)
+    assert !inp.just_released(BTN_RIGHT)
+    assert inp.nes_mask() == BTN_RIGHT
+    assert is_host_quicksave_pressed(inp)
+
+    // Hold same buttons next frame: rising edge clears
+    inp.update(BTN_RIGHT | BTN_QUICKSAVE)
+    assert inp.held(BTN_RIGHT)
+    assert !inp.just_pressed(BTN_RIGHT)
+    assert !is_host_quicksave_pressed(inp)
+
+    // Perpendicular thumb roll RIGHT -> RIGHT | UP turns immediately to Up
+    inp.update(BTN_RIGHT | BTN_UP)
+    assert inp.dpad_direction(.Right) == .Some(.Up)
+
+    // Release RIGHT
+    inp.update(BTN_UP)
+    assert inp.just_released(BTN_RIGHT)
+    assert inp.dpad_direction(.Up) == .Some(.Up)
+
+    // NES Quick-Save combo fires ONLY in SubscreenPause on Up+A or Select
+    inp.reset()
+    inp.update(BTN_UP)
+    assert !is_nes_quicksave_combo(inp, .SubscreenPause)
+    assert !is_nes_quicksave_combo(inp, .Overworld)
+
+    inp.update(BTN_UP | BTN_A)
+    assert is_nes_quicksave_combo(inp, .SubscreenPause)
+    assert !is_nes_quicksave_combo(inp, .Overworld)
+
+    inp.update(BTN_UP | BTN_A) // Held without rising edge
+    assert !is_nes_quicksave_combo(inp, .SubscreenPause)
+
+    inp.update(BTN_SELECT)
+    assert is_nes_quicksave_combo(inp, .SubscreenPause)
+    assert !is_nes_quicksave_combo(inp, .Overworld)
+}
+
+// =========================================================================
+// Test 3: 2048-Byte SRAM Round-Trip, CRC32 & Atomic Rejection Matrix
+// =========================================================================
+test "sram_roundtrip_crc32_and_atomic_rejection" {
+    // IEEE 802.3 CRC32 standard test vectors
+    assert crc32_ieee(b"123456789") == 0xCBF4_3926u32
+    assert crc32_ieee(b"") == 0x0000_0000u32
+
+    let save = SaveData.new()
+    save.slots[0u64].register(b"LINK    ")
+    save.slots[0u64].rupees = 123u8
+    save.slots[0u64].keys = 4u8
+    save.slots[0u64].set_overworld_secret(0u8)
+    save.slots[0u64].set_overworld_secret(127u8)
+    save.slots[0u64].set_overworld_misc(119u8)
+
+    save.slots[1u64].register(b"ZELDA   ")
+    assert save.slots[1u64].quest == 2u8
+    save.slots[1u64].deaths = 999u16
+    save.slots[1u64].max_hp_half = 32u8
+    save.slots[1u64].sword = SWORD_MAGICAL
+    save.slots[1u64].shield = SHIELD_MAGICAL
+    save.slots[1u64].ring = RING_RED
+    save.slots[1u64].b_items_bitmask = 0xFFu8
+    save.slots[1u64].passives_bitmask = 0xFFu8
+    save.slots[1u64].potions = 2u8
+    save.slots[1u64].arrows = 2u8
+    save.slots[1u64].candle_tier = 2u8
+    save.slots[1u64].boomerang_tier = 2u8
+    save.slots[1u64].equipped_b = 8u8
+    save.slots[1u64].rupees = 255u8
+    save.slots[1u64].keys = 9u8
+    save.slots[1u64].max_bombs = 16u8
+    save.slots[1u64].bombs = 16u8
+    save.slots[1u64].triforce_mask = 0x03FFu16
+    save.slots[1u64].overworld_hc_taken = 0x5Au8
+    save.slots[1u64].overworld_global_flags = 0x007Fu16
+    for d in 0u64..9u64 {
+        save.slots[1u64].dungeons[d].map = 1u8
+        save.slots[1u64].dungeons[d].compass = 1u8
+        save.slots[1u64].dungeons[d].boss_defeated = 1u8
+        save.slots[1u64].dungeons[d].triforce_taken = 1u8
+        save.slots[1u64].dungeons[d].item_flags = 0xABCDu16
+        save.slots[1u64].dungeons[d].mark_room_visited(0u8)
+        save.slots[1u64].dungeons[d].mark_room_visited(63u8)
+        save.slots[1u64].dungeons[d].mark_room_item_taken(63u8)
+        save.slots[1u64].dungeons[d].mark_door_opened(63u8, .Up)
+        save.slots[1u64].dungeons[d].mark_door_opened(63u8, .Down)
+        save.slots[1u64].dungeons[d].mark_door_opened(63u8, .Left)
+        save.slots[1u64].dungeons[d].mark_door_opened(63u8, .Right)
+    }
+
+    // Short output buffer rejected safely
+    let short_out = Vec.filled<u8>(2047u64, 0u8)
+    assert save.serialize_into(mut short_out.view_of_mut()) == 0u32
+
+    // Deterministic serialize into pre-dirtied buffers
+    let buf_a = Vec.filled<u8>(SAVE_RAM_BYTES_U64, 0xAAu8)
+    let buf_b = Vec.filled<u8>(SAVE_RAM_BYTES_U64, 0x55u8)
+    assert save.serialize_into(mut buf_a.view_of_mut()) == SAVE_RAM_BYTES
+    assert save.serialize_into(mut buf_b.view_of_mut()) == SAVE_RAM_BYTES
+    for i in 0u64..SAVE_RAM_BYTES_U64 {
+        assert buf_a[i] == buf_b[i]
+    }
+    assert buf_a[0u64] == 0x5Au8 && buf_a[1u64] == 0x42u8 && buf_a[2u64] == 0x4Cu8 && buf_a[3u64] == 0x44u8
+    assert buf_a[4u64] == 1u8 && buf_a[5u64] == 0u8
+    assert buf_a[6u64] == 0u8 && buf_a[7u64] == 0u8
+    assert buf_a[2042u64] == 0u8 && buf_a[2043u64] == 0u8
+
+    // Full round-trip restore
+    let restored = SaveData.new()
+    assert restored.deserialize(buf_a.view_of())
+    assert restored.slots[0u64] == save.slots[0u64]
+    assert restored.slots[1u64] == save.slots[1u64]
+    assert restored.slots[2u64] == save.slots[2u64]
+    assert restored.slots[0u64].has_overworld_secret(0u8)
+    assert restored.slots[0u64].has_overworld_secret(127u8)
+    assert !restored.slots[0u64].has_overworld_secret(64u8)
+    assert restored.slots[0u64].has_overworld_misc(119u8)
+    assert restored.slots[1u64].dungeons[8u64].is_room_visited(63u8)
+    assert restored.slots[1u64].dungeons[8u64].is_room_item_taken(63u8)
+    assert restored.slots[1u64].dungeons[8u64].is_door_opened(63u8, .Right)
+    assert !restored.slots[1u64].dungeons[8u64].is_door_opened(62u8, .Right)
+
+    // Length rejection (2047 and 2049) leaves `restored` untouched
+    let trunc = Vec.filled<u8>(2047u64, 0u8)
+    let over = Vec.filled<u8>(2049u64, 0u8)
+    assert !restored.deserialize(trunc.view_of())
+    assert !restored.deserialize(over.view_of())
+    assert restored.slots[1u64] == save.slots[1u64]
+
+    // Single bit-flip across header, slots 0/1/2, reserved, and CRC32 rejected atomically
+    let flip_offsets: [u64; 8] = [0u64, 4u64, 6u64, 12u64, 700u64, 1400u64, 2042u64, 2047u64]
+    for fi in 0u64..8u64 {
+        let off = flip_offsets[fi]
+        let bad = Vec.filled<u8>(SAVE_RAM_BYTES_U64, 0u8)
+        for j in 0u64..SAVE_RAM_BYTES_U64 {
+            bad[j] = buf_a[j]
+        }
+        bad[off] ^= 0x01u8
+        assert !restored.deserialize(bad.view_of())
+        assert restored.slots[1u64] == save.slots[1u64]
+    }
+
+    // Forged valid-CRC32 semantic bound rejections (all must reject atomically!)
+    let forged_cases: [(u64, u8); 13] = [
+        (4u64, 2u8), // version = 2
+        (6u64, 1u8), // flags = 1
+        (8u64 + 0u64, 2u8), // occupied = 2
+        (8u64 + 1u64, 0x7Fu8), // invalid name byte
+        (8u64 + 9u64, 3u8), // quest = 3
+        (8u64 + 12u64, 5u8), // odd max_hp_half
+        (8u64 + 12u64, 4u8), // max_hp_half < 6
+        (8u64 + 12u64, 34u8), // max_hp_half > 32
+        (8u64 + 13u64, 4u8), // sword = 4
+        (8u64 + 24u64, 10u8), // keys = 10
+        (8u64 + 26u64, 10u8), // max_bombs = 10
+        (8u64 + 25u64, 9u8), // bombs = 9 > max_bombs(8)
+        (8u64 + 64u64, 2u8), // dungeon[0].map = 2
+    ]
+    for ci in 0u64..13u64 {
+        let (off, bad_val) = forged_cases[ci]
+        let bad = Vec.filled<u8>(SAVE_RAM_BYTES_U64, 0u8)
+        for j in 0u64..SAVE_RAM_BYTES_U64 {
+            bad[j] = buf_a[j]
+        }
+        bad[off] = bad_val
+        patch_sram_crc(mut bad.view_of_mut())
+        assert !restored.deserialize(bad.view_of())
+        assert restored.slots[0u64] == save.slots[0u64]
+        assert restored.slots[1u64] == save.slots[1u64]
+    }
+
+    // Forged triforce_mask > 0x03FF rejected atomically
+    let bad_tri = Vec.filled<u8>(SAVE_RAM_BYTES_U64, 0u8)
+    for j in 0u64..SAVE_RAM_BYTES_U64 {
+        bad_tri[j] = buf_a[j]
+    }
+    bad_tri[8u64 + 28u64] = 0x04u8 // 0x0400
+    patch_sram_crc(mut bad_tri.view_of_mut())
+    assert !restored.deserialize(bad_tri.view_of())
+    assert restored.slots[0u64] == save.slots[0u64]
+}
+
+// =========================================================================
+// Test 4: 1.5 px/f Fixed-Point Speed & Strict Cardinal-Only Movement
+// =========================================================================
+test "player_fixed_point_speed_and_cardinal_only" {
+    let g = GameState.new(1u32)
+    register_and_load_slot0(mut g, false)
+    g.player.set_pos_px(64i32, 144i32)
+    g.player.dir = .Right
+
+    // Frame 1: 64.0 -> 65.5 (px=65)
+    let _ = g.step_frame(BTN_RIGHT)
+    assert g.player.x_px() == 65i32
+    assert g.player.y_px() == 144i32
+    // Frame 2: 65.5 -> 67.0 (px=67, total +3 px in 2 frames)
+    let _ = g.step_frame(BTN_RIGHT)
+    assert g.player.x_px() == 67i32
+    assert g.player.y_px() == 144i32
+
+    // 18 more frames (20 total) = exact +30 px (64 + 30 = 94)
+    step_n(mut g, 18u32, BTN_RIGHT)
+    assert g.player.x_px() == 94i32
+    assert g.player.y_px() == 144i32
+
+    // Holding diagonal RIGHT | UP must move strictly on 1 axis per frame (dx == 0 || dy == 0)
+    g.player.set_pos_px(96i32, 144i32)
+    let _ = g.step_frame(BTN_RIGHT)
+    for _ in 0u32..12u32 {
+        let px0 = g.player.x_fp
+        let py0 = g.player.y_fp
+        let _ = g.step_frame(BTN_RIGHT | BTN_UP)
+        let dx = g.player.x_fp - px0
+        let dy = g.player.y_fp - py0
+        assert dx == 0i32 || dy == 0i32
+    }
+    // Thumb roll from RIGHT into RIGHT | UP switches direction smoothly to Up
+    assert g.player.dir == .Up
+}
+
+// =========================================================================
+// Test 5: Exact 8 px Half-Tile Perpendicular Alignment Snap Trace
+// =========================================================================
+test "player_8px_half_tile_snap_trace" {
+    let g = GameState.new(1u32)
+    register_and_load_slot0(mut g, false)
+
+    // Trace 1: (101, 144) facing Right -> press UP
+    // Nearest 8px grid: 96 (5px) vs 104 (3px) -> snaps +X to 104 over 2f, moves Y on f3 & f4
+    g.player.set_pos_px(101i32, 144i32)
+    g.player.dir = .Right
+    g.player.prev_move_dir = .Right
+
+    let _ = g.step_frame(BTN_UP)
+    assert g.player.dir == .Up
+    assert g.player.x_px() == 102i32 && g.player.y_px() == 144i32
+
+    let _ = g.step_frame(BTN_UP)
+    assert g.player.x_px() == 104i32 && g.player.y_px() == 144i32
+
+    let _ = g.step_frame(BTN_UP)
+    assert g.player.x_px() == 104i32 && g.player.y_px() == 142i32
+
+    let _ = g.step_frame(BTN_UP)
+    assert g.player.x_px() == 104i32 && g.player.y_px() == 141i32
+
+    // Trace 2: (99, 144) -> nearer to 96 (3px) -> snaps -X to 96 in 2f
+    g.player.set_pos_px(99i32, 144i32)
+    g.player.dir = .Left
+    g.player.prev_move_dir = .Left
+    let _ = g.step_frame(BTN_UP)
+    assert g.player.x_px() == 97i32 && g.player.y_px() == 144i32
+    let _ = g.step_frame(BTN_UP)
+    assert g.player.x_px() == 96i32 && g.player.y_px() == 144i32
+    let _ = g.step_frame(BTN_UP)
+    assert g.player.x_px() == 96i32 && g.player.y_px() == 142i32
+
+    // Trace 3: Exact 4.0 px midpoint (100, 144) follows prev_move_dir in 3 frames (max latency)
+    g.player.set_pos_px(100i32, 144i32)
+    g.player.dir = .Left
+    g.player.prev_move_dir = .Left
+    step_n(mut g, 3u32, BTN_UP)
+    assert g.player.x_px() == 96i32 && g.player.y_px() == 144i32
+    let _ = g.step_frame(BTN_UP)
+    assert g.player.x_px() == 96i32 && g.player.y_px() == 142i32
+}
+
+// =========================================================================
+// Test 6: 16x8 Lower-Half Terrain Hitbox & Partial 8x8 Quadrant Corners
+// =========================================================================
+test "player_16x8_hitbox_and_partial_8x8_corners" {
+    let tiles = Vec.filled<u8>(ROOM_TILE_COUNT, TileKind.Floor.to_u8())
+    // Place solid Wall at (tx=5, ty=2) -> x=[80..95], y=[96..111]
+    tiles[2u64 * 16u64 + 5u64] = TileKind.Wall.to_u8()
+
+    // Link head overlaps bottom 8 px of wall above:
+    // At py = 104, lower hitbox is y=[112..119] -> strictly below wall [96..111] -> CLEAR!
+    assert !collides_terrain(tiles.view_of(), 80i32, 104i32)
+    // At py = 103, lower hitbox is y=[111..118] -> touches wall row 111 -> BLOCKED!
+    assert collides_terrain(tiles.view_of(), 80i32, 103i32)
+
+    // Place partial SlopeTopLeft (0x01) at (tx=8, ty=5) -> x=[128..143], y=[144..159]
+    // Solid quadrant is ONLY TL: x=[128..135], y=[144..151]
+    tiles[5u64 * 16u64 + 8u64] = TileKind.SlopeTopLeft.to_u8()
+    // Hitbox at px=136, py=136 -> x=[136..151], y=[144..151] (TR quadrant) -> CLEAR!
+    assert !collides_terrain(tiles.view_of(), 136i32, 136i32)
+    // Hitbox at px=128, py=144 -> x=[128..143], y=[152..159] (BL+BR quadrants) -> CLEAR!
+    assert !collides_terrain(tiles.view_of(), 128i32, 144i32)
+    // Hitbox at px=128, py=136 -> x=[128..143], y=[144..151] (includes TL quadrant) -> BLOCKED!
+    assert collides_terrain(tiles.view_of(), 128i32, 136i32)
+
+    // Test flush-clamping against solid wall during movement
+    let g = GameState.new(1u32)
+    register_and_load_slot0(mut g, false)
+    for i in 0u64..ROOM_TILE_COUNT {
+        g.room_tiles[i] = TileKind.Floor.to_u8()
+    }
+    // Solid wall at col 8 (x=128..143), row 5 (y=144..159)
+    g.room_tiles[5u64 * 16u64 + 8u64] = TileKind.Wall.to_u8()
+    g.player.set_pos_px(104i32, 144i32)
+    step_n(mut g, 30u32, BTN_RIGHT)
+    // Link width 16 stops strictly flush at x=112 (112+15 = 127, wall starts 128)
+    assert g.player.x_px() == 112i32
+}
+
+// =========================================================================
+// Test 7: Horizontal 64f Scroll (4 px/f), Input Freeze & Stationary HUD
+// =========================================================================
+test "scroll_horizontal_64f_input_freeze_and_stationary_hud" {
+    let g = GameState.new(1u32)
+    register_and_load_slot0(mut g, false)
+    assert g.room.screen_id == 119u8 // H-8
+
+    // Place Link near eastern corridor (row 5 -> y=144 is open on H-8)
+    g.player.set_pos_px(240i32, 144i32)
+    let _ = g.step_frame(BTN_RIGHT)
+    assert g.flow.mode == .ScrollTransition
+    assert g.scroll.active
+    assert g.scroll.dir == .Right
+    assert g.scroll.total_frames == 64u16
+
+    let fb_before = Vec.filled<u8>(FRAMEBUFFER_BYTES_U64, 0u8)
+    let fb_mid = Vec.filled<u8>(FRAMEBUFFER_BYTES_U64, 0u8)
+    assert g.render_rgba(mut fb_before.view_of_mut()) == FRAMEBUFFER_BYTES
+
+    // Frames 1..63 stay in ScrollTransition, offset == frame * 4, all buttons ignored
+    for f in 1u16..64u16 {
+        let hostile_btn = BTN_START | BTN_SELECT | BTN_LEFT | BTN_A | BTN_B
+        let _ = g.step_frame(hostile_btn)
+        assert g.flow.mode == .ScrollTransition
+        assert g.scroll.frame == f
+        assert g.scroll.offset_px == f * 4u16
+        if f == 32u16 {
+            assert g.render_rgba(mut fb_mid.view_of_mut()) == FRAMEBUFFER_BYTES
+            // Verify top 64 px HUD is pixel-for-pixel stationary during scroll
+            let hud_bytes = 64u64 * 256u64 * 4u64
+            for b in 0u64..hud_bytes {
+                assert fb_before[b] == fb_mid[b]
+            }
+        }
+    }
+
+    // Frame 64 completes scroll onto screen 120 (I-8) at x = 0
+    let _ = g.step_frame(0u32)
+    assert g.flow.mode == .Overworld
+    assert !g.scroll.active
+    assert g.room.screen_id == 120u8
+    assert g.player.x_px() == 0i32
+    assert g.player.y_px() == 144i32
+}
+
+// =========================================================================
+// Test 8: Vertical 44f Scroll (8 px/2f Cadence) & World Border Clamp
+// =========================================================================
+test "scroll_vertical_44f_cadence_and_border_clamp" {
+    let g = GameState.new(1u32)
+    register_and_load_slot0(mut g, false)
+    assert g.room.screen_id == 119u8
+
+    // Walk off north opening of H-8 (cols 6..9 -> x=112, y=64)
+    g.player.set_pos_px(112i32, 64i32)
+    let _ = g.step_frame(BTN_UP)
+    assert g.flow.mode == .ScrollTransition
+    assert g.scroll.dir == .Up
+    assert g.scroll.total_frames == 44u16
+
+    for f in 1u16..44u16 {
+        let _ = g.step_frame(BTN_START | BTN_DOWN)
+        assert g.flow.mode == .ScrollTransition
+        assert g.scroll.frame == f
+        let want_off = (f / 2u16) * 8u16
+        assert g.scroll.offset_px == want_off
+    }
+
+    // Frame 44 finishes in Overworld screen 103 (H-7) at y=224
+    let _ = g.step_frame(0u32)
+    assert g.flow.mode == .Overworld
+    assert g.room.screen_id == 103u8
+    assert g.player.y_px() == 224i32
+
+    // Return to row 7 (H-8) with floor at bottom row to verify southern world border never scrolls
+    g.room.screen_id = 119u8
+    for i in 0u64..ROOM_TILE_COUNT {
+        g.room_tiles[i] = TileKind.Floor.to_u8()
+    }
+    g.player.set_pos_px(112i32, 224i32)
+    step_n(mut g, 10u32, BTN_DOWN)
+    assert g.flow.mode == .Overworld
+    assert g.room.screen_id == 119u8
+    assert g.player.y_px() == 224i32
+}
+
+// =========================================================================
+// Test 9: Dungeon Post-Scroll 32 px (2-Tile) Auto-Walk
+// =========================================================================
+test "dungeon_scroll_autowalk_32px" {
+    let g = GameState.new(1u32)
+    register_and_load_slot0(mut g, false)
+
+    g.flow.mode = .Dungeon
+    g.room.dungeon_id = 1u8
+    g.room.screen_id = 27u8 // row 3, col 3
+    g.room.dungeon_entry_screen = 27u8
+    load_room_layout(mut g, 1u8, 27u8)
+    g.player.set_pos_px(120i32, 64i32)
+
+    // Walk north into doorway -> triggers 44f vertical scroll into room 19 (row 2, col 3)
+    let _ = g.step_frame(BTN_UP)
+    assert g.flow.mode == .ScrollTransition
+    step_n(mut g, 44u32, 0u32)
+
+    assert g.flow.mode == .Dungeon
+    assert g.room.screen_id == 19u8
+    assert g.player.y_px() == 224i32
+    assert g.player.autowalk_fp == DUNGEON_AUTOWALK_FP // 32 << 8 = 8192
+
+    // Hold opposing DOWN while auto-walk completes (ceil(32 / 1.5) = 22 frames)
+    step_n(mut g, 22u32, BTN_DOWN)
+    assert g.player.autowalk_fp == 0i32
+    assert g.player.y_px() == 192i32 // exact 224 - 32 = 192 (2 tiles inside)
+
+    // Next frame player regains control and moves DOWN
+    let _ = g.step_frame(BTN_DOWN)
+    assert g.player.y_px() == 193i32
+}
+
+// =========================================================================
+// Test 10: 60f I-Frames, Blue/Red Ring Scaling & Knockback Wall Clamp
+// =========================================================================
+test "iframes_ring_scaling_and_knockback_clamping" {
+    let g = GameState.new(1u32)
+    register_and_load_slot0(mut g, false)
+    g.player.max_hp_half = 16u8
+    g.player.hp_half = 16u8
+    g.player.set_pos_px(120i32, 144i32)
+
+    // No ring (1x): 2 half-hearts -> 14, grants 60f i-frames
+    assert apply_player_damage(mut g, 2u8, .Left, 4u8)
+    assert g.player.hp_half == 14u8
+    assert g.player.iframes == 60u16
+
+    // Subsequent hit rejected during all 60f of i-frames
+    assert !apply_player_damage(mut g, 4u8, .Right, 4u8)
+    // Verify 4 frames of 4 px/f knockback leftward: 120 - 16 = 104
+    step_n(mut g, 4u32, 0u32)
+    assert g.player.x_px() == 104i32
+    assert g.player.knockback_frames == 0u8
+
+    // Run remaining 56 frames of i-frames (60 total)
+    step_n(mut g, 56u32, 0u32)
+    assert g.player.iframes == 0u16
+
+    // Blue Ring (1/2x fractional): two 1-half-heart hits deal 0 then 1 half-heart
+    g.session.ring = RING_BLUE
+    assert apply_player_damage(mut g, 1u8, .Right, 1u8)
+    assert g.player.hp_half == 14u8
+    assert g.player.dmg_frac == 2u8
+    step_n(mut g, 60u32, 0u32)
+    assert apply_player_damage(mut g, 1u8, .Right, 1u8)
+    assert g.player.hp_half == 13u8
+    assert g.player.dmg_frac == 0u8
+    step_n(mut g, 60u32, 0u32)
+
+    // Red Ring (1/4x fractional): four 1-half-heart hits deal 0, 0, 0, 1 half-heart
+    g.session.ring = RING_RED
+    for k in 0u8..3u8 {
+        assert apply_player_damage(mut g, 1u8, .Right, 1u8)
+        assert g.player.hp_half == 13u8
+        assert g.player.dmg_frac == k + 1u8
+        step_n(mut g, 60u32, 0u32)
+    }
+    assert apply_player_damage(mut g, 1u8, .Right, 1u8)
+    assert g.player.hp_half == 12u8
+    assert g.player.dmg_frac == 0u8
+    step_n(mut g, 60u32, 0u32)
+
+    // Knockback against solid wall stops flush without clipping or scrolling
+    for i in 0u64..ROOM_TILE_COUNT {
+        g.room_tiles[i] = TileKind.Floor.to_u8()
+    }
+    g.room_tiles[5u64 * 16u64 + 1u64] = TileKind.Wall.to_u8() // x=[16..31]
+    g.player.set_pos_px(38i32, 144i32) // 6 px right of wall
+    assert apply_player_damage(mut g, 1u8, .Left, 6u8)
+    step_n(mut g, 6u32, 0u32)
+    assert g.player.x_px() == 32i32 // flush against wall x=31
+    assert g.flow.mode == .Overworld
+}
+
+// =========================================================================
+// Test 11: 6-Screen Enemy History Ring Buffer & Dungeon Reset
+// =========================================================================
+test "screen_enemy_history_6_slot_ring_and_dungeon_reset" {
+    let g = GameState.new(1u32)
+    clear_screen_history(mut g)
+
+    // Record 6 distinct overworld screens S10..S15
+    for s in 0u8..6u8 {
+        record_screen_exit(mut g, 0u8, 10u8 + s, s, 6u8)
+    }
+    for s in 0u8..6u8 {
+        let rec = lookup_screen_enemies(g, 0u8, 10u8 + s)
+        assert rec.is_some()
+        if rec is .Some(e) {
+            assert e.remaining_count == s
+            assert e.cleared_all == (s == 0u8)
+        }
+    }
+
+    // Updating an existing screen in place does NOT evict S10
+    record_screen_exit(mut g, 0u8, 11u8, 0u8, 6u8)
+    assert lookup_screen_enemies(g, 0u8, 10u8).is_some()
+    if lookup_screen_enemies(g, 0u8, 11u8) is .Some(e) {
+        assert e.remaining_count == 0u8 && e.cleared_all
+    }
+
+    // 7th distinct screen evicts oldest (S10) while retaining S11..S15
+    record_screen_exit(mut g, 0u8, 99u8, 2u8, 4u8)
+    assert lookup_screen_enemies(g, 0u8, 10u8).is_none()
+    assert lookup_screen_enemies(g, 0u8, 99u8).is_some()
+    assert lookup_screen_enemies(g, 0u8, 15u8).is_some()
+
+    // Dungeon reset clears dungeon entries while preserving overworld entries
+    record_screen_exit(mut g, 1u8, 5u8, 1u8, 4u8)
+    assert lookup_screen_enemies(g, 1u8, 5u8).is_some()
+    reset_dungeon_history(mut g)
+    assert lookup_screen_enemies(g, 1u8, 5u8).is_none()
+    assert lookup_screen_enemies(g, 0u8, 99u8).is_some()
+}
+
+// =========================================================================
+// Test 12: Title -> AttractStory -> AttractTreasures -> Title Loop & Start Skip
+// =========================================================================
+test "flow_title_attract_loop_and_start_skip" {
+    let g = GameState.new(1u32)
+    assert g.flow.mode == .Title
+
+    step_n(mut g, 539u32, 0u32)
+    assert g.flow.mode == .Title
+    let _ = g.step_frame(0u32)
+    assert g.flow.mode == .AttractStory
+
+    step_n(mut g, 359u32, 0u32)
+    assert g.flow.mode == .AttractStory
+    let _ = g.step_frame(0u32)
+    assert g.flow.mode == .AttractTreasures
+
+    step_n(mut g, 359u32, 0u32)
+    assert g.flow.mode == .AttractTreasures
+    let _ = g.step_frame(0u32)
+    assert g.flow.mode == .Title
+
+    // Start skips immediately from Title, AttractStory, and AttractTreasures
+    press_release(mut g, BTN_START)
+    assert g.flow.mode == .FileSelect
+
+    let _ = g.reset(1u32, 0u32)
+    step_n(mut g, 540u32, 0u32)
+    assert g.flow.mode == .AttractStory
+    press_release(mut g, BTN_START)
+    assert g.flow.mode == .FileSelect
+
+    let _ = g.reset(1u32, 0u32)
+    step_n(mut g, 900u32, 0u32)
+    assert g.flow.mode == .AttractTreasures
+    press_release(mut g, BTN_START)
+    assert g.flow.mode == .FileSelect
+}
+
+// =========================================================================
+// Test 13: Registration (A/B Wrap, ZELDA Q2), Elimination & 3-Heart Load
+// =========================================================================
+test "flow_register_zelda_q2_elimination_and_3heart_load" {
+    let g = GameState.new(1u32)
+    // Enter NameRegister to test A/B cursor wrap 7 -> 0
+    press_release(mut g, BTN_START)
+    while g.flow.file_cursor != 3u8 {
+        press_release(mut g, BTN_DOWN)
+    }
+    press_release(mut g, BTN_A)
+    assert g.flow.mode == .NameRegister
+    for _ in 0u8..8u8 {
+        press_release(mut g, BTN_A) // 8x 'A' wraps reg_pos back to 0
+    }
+    assert g.flow.reg_pos == 0u8
+    for _ in 0u8..8u8 {
+        press_release(mut g, BTN_B) // 8x space wraps reg_pos back to 0 and blanks name
+    }
+    assert g.flow.reg_pos == 0u8
+    // Committing blank name cancels cleanly without dirtying save
+    press_release(mut g, BTN_START)
+    assert g.flow.mode == .FileSelect
+    assert !g.is_save_dirty()
+    assert g.save.slots[0u64].occupied == 0u8
+
+    // Test NameRegister SELECT cycling empty slots & END cell (3,10) commit
+    let _ = g.reset(1u32, 1u32)
+    press_release(mut g, BTN_START)
+    while g.flow.file_cursor != 3u8 {
+        press_release(mut g, BTN_DOWN)
+    }
+    press_release(mut g, BTN_A)
+    assert g.flow.mode == .NameRegister
+    assert g.flow.reg_slot == 0u8
+    press_release(mut g, BTN_SELECT) // cycles to empty slot 1
+    assert g.flow.reg_slot == 1u8
+    press_release(mut g, BTN_A) // writes 'A' at pos 0
+    move_reg_cursor_to(mut g, 3u8, 10u8) // cell 43 = END
+    press_release(mut g, BTN_A) // commits slot 1 via END cell
+    assert g.flow.mode == .FileSelect
+    assert g.save.slots[0u64].occupied == 0u8
+    assert g.save.slots[1u64].occupied == 1u8
+    assert g.save.slots[1u64].name[0u64] == 65u8 // 'A'
+
+    // Soft reset preserves SaveData; hard reset wipes SaveData
+    assert g.reset(1u32, 0u32) == 1u32
+    assert g.flow.mode == .Title
+    assert g.save.slots[1u64].occupied == 1u8
+    assert g.reset(1u32, 1u32) == 1u32
+    assert g.save.slots[1u64].occupied == 0u8
+
+    // Register "ZELDA" via real controller inputs -> Quest 2 immediately!
+    register_and_load_slot0(mut g, true)
+    assert g.save.slots[0u64].quest == 2u8
+    assert g.session.quest == 2u8
+    assert g.is_save_dirty()
+    assert g.room.screen_id == 119u8
+    assert g.player.hp_half == 6u8
+    let tel: [u32; 16] = [0u32; 16]
+    assert g.read_telemetry(mut tel) == 16u32
+    assert (tel[2u64] & 0x0100u32) != 0u32
+
+    // Loading a slot with max_hp_half == 32 ALWAYS spawns with hp_half == 6 (3 full hearts)
+    g.save.slots[1u64].register(b"HERO    ")
+    g.save.slots[1u64].max_hp_half = 32u8
+    load_slot_into_gameplay(mut g, 1u8)
+    assert g.player.max_hp_half == 32u8
+    assert g.player.hp_half == 6u8
+
+    // Full-slots check: when all 3 slots occupied, choosing REGISTER stays in FileSelect
+    g.save.slots[2u64].register(b"THIRD   ")
+    g.flow.mode = .FileSelect
+    g.flow.file_cursor = 3u8
+    press_release(mut g, BTN_A)
+    assert g.flow.mode == .FileSelect
+
+    // Elimination mode erases slot 1 and END returns to FileSelect
+    g.clear_save_dirty()
+    g.flow.file_cursor = 4u8
+    press_release(mut g, BTN_A)
+    assert g.flow.mode == .Elimination
+    press_release(mut g, BTN_DOWN) // cursor -> slot 1
+    press_release(mut g, BTN_A) // eliminate slot 1
+    assert g.save.slots[1u64].occupied == 0u8
+    assert g.is_save_dirty()
+    assert g.flow.mode == .Elimination
+    press_release(mut g, BTN_DOWN) // 2
+    press_release(mut g, BTN_DOWN) // 3 (END)
+    press_release(mut g, BTN_A)
+    assert g.flow.mode == .FileSelect
+}
+
+// =========================================================================
+// Test 14: Subscreen 44f Slide, Owned B-Item Cursor & Select Freeze
+// =========================================================================
+test "flow_subscreen_slide_b_items_and_select_freeze" {
+    let g = GameState.new(1u32)
+    register_and_load_slot0(mut g, false)
+    // Own only Boomerang (bit 0 = id 1), Candle (bit 3 = id 4), and Rod (bit 7 = id 8)
+    g.session.b_items_bitmask = BITEM_BIT_BOOMERANG | BITEM_BIT_CANDLE | BITEM_BIT_ROD
+    g.session.equipped_b = 1u8
+
+    // Start opens SubscreenPause and slides down in exact 44 frames (176 px)
+    let _ = g.step_frame(BTN_START)
+    assert g.flow.mode == .SubscreenPause
+    assert g.subscreen.phase == .SlidingDown
+    step_n(mut g, 43u32, 0u32)
+    assert g.subscreen.phase == .SlidingDown
+    assert g.subscreen.offset_px == 172u16
+    let _ = g.step_frame(0u32)
+    assert g.subscreen.phase == .Open
+    assert g.subscreen.offset_px == 176u16
+
+    // Right cycles ONLY across owned items: 1 -> 4 -> 8 -> 1
+    press_release(mut g, BTN_RIGHT)
+    assert g.session.equipped_b == 4u8
+    press_release(mut g, BTN_RIGHT)
+    assert g.session.equipped_b == 8u8
+    let tel: [u32; 16] = [0u32; 16]
+    assert g.read_telemetry(mut tel) == 16u32
+    assert (tel[13u64] & 0xFFu32) == 8u32
+    press_release(mut g, BTN_RIGHT)
+    assert g.session.equipped_b == 1u8
+
+    // Start slides up in exact 44 frames returning to Overworld
+    let _ = g.step_frame(BTN_START)
+    assert g.subscreen.phase == .SlidingUp
+    step_n(mut g, 43u32, 0u32)
+    assert g.flow.mode == .SubscreenPause
+    assert g.subscreen.offset_px == 4u16
+    let _ = g.step_frame(0u32)
+    assert g.flow.mode == .Overworld
+    assert g.subscreen.offset_px == 0u16
+
+    // Select Freeze: zero slide, freezes position and iframes, resumes cleanly
+    g.player.iframes = 40u16
+    let x0 = g.player.x_fp
+    let y0 = g.player.y_fp
+    press_release(mut g, BTN_SELECT)
+    assert g.flow.mode == .SelectFreeze
+    assert g.subscreen.offset_px == 0u16
+    step_n(mut g, 20u32, BTN_RIGHT | BTN_UP)
+    assert g.player.x_fp == x0 && g.player.y_fp == y0
+    assert g.player.iframes == 40u16
+    press_release(mut g, BTN_SELECT)
+    assert g.flow.mode == .Overworld
+}
+
+// =========================================================================
+// Test 15: Dying 100f Sequence, Game Over CONTINUE/SAVE/RETRY & Quick-Save
+// =========================================================================
+test "flow_dying_100f_gameover_continue_save_retry_quicksave" {
+    let g = GameState.new(1u32)
+    register_and_load_slot0(mut g, false)
+    g.clear_save_dirty()
+    g.session.rupees = 77u8
+    g.player.sword_cursed_perm = true
+    g.player.dir = .Down
+
+    // Lethal hit -> Dying (13); deaths NOT incremented yet!
+    assert apply_player_damage(mut g, 6u8, .Down, 4u8)
+    assert g.flow.mode == .Dying
+    assert g.session.deaths == 0u16
+
+    // Verify 60f spin rotates direction every 4 frames, plus 20f dim + 20f puff = 100f total
+    let dir_changes: u32 = 0u32
+    let last_dir = g.player.dir
+    for f in 0u16..99u16 {
+        let _ = g.step_frame(0u32)
+        assert g.flow.mode == .Dying
+        if g.player.dir != last_dir {
+            dir_changes += 1u32
+            last_dir = g.player.dir
+        }
+    }
+    assert dir_changes == 15u32 // 60 / 4 = 15 direction changes during spin
+    let _ = g.step_frame(0u32) // 100th frame -> GameOverMenu
+    assert g.flow.mode == .GameOverMenu
+    assert g.session.deaths == 0u16
+
+    // Choice 0: CONTINUE (+1 death, 3 full hearts, H-8, clears curse & transient room state)
+    g.room.active_enemies = 4u8
+    g.room.screen_initial_enemies = 5u8
+    g.room.active_projectiles = 2u8
+    g.player.candle_used_on_screen = true
+    press_release(mut g, BTN_A)
+    assert g.flow.mode == .Overworld
+    assert g.session.deaths == 1u16
+    assert g.player.hp_half == 6u8
+    assert g.room.screen_id == 119u8
+    assert !g.player.sword_cursed_perm
+    assert !g.player.candle_used_on_screen
+    assert g.room.active_enemies == 0u8
+    assert g.room.screen_initial_enemies == 0u8
+    assert g.room.active_projectiles == 0u8
+
+    // Dungeon CONTINUE respawns at dungeon_entry_screen with 3 full hearts and clears dungeon history
+    record_screen_exit(mut g, 0u8, 118u8, 2u8, 4u8)
+    record_screen_exit(mut g, 1u8, 51u8, 1u8, 4u8)
+    g.flow.mode = .Dungeon
+    g.room.dungeon_id = 1u8
+    g.room.dungeon_entry_screen = 59u8
+    g.room.screen_id = 51u8
+    g.player.hp_half = 1u8
+    g.flow.mode = .GameOverMenu
+    g.flow.game_over_cursor = 0u8 // CONTINUE
+    g.flow.quick_save_mode = false
+    press_release(mut g, BTN_A)
+    assert g.flow.mode == .Dungeon
+    assert g.room.screen_id == 59u8
+    assert g.player.hp_half == 6u8
+    assert g.session.deaths == 2u16
+    assert lookup_screen_enemies(g, 1u8, 51u8).is_none()
+    assert lookup_screen_enemies(g, 0u8, 118u8).is_some()
+    g.room.dungeon_id = 0u8
+    g.session.deaths = 1u16
+
+    // Trigger RETRY from GameOverMenu: +0 deaths, NO SRAM save!
+    g.session.rupees = 200u8
+    g.flow.mode = .GameOverMenu
+    g.flow.game_over_cursor = 2u8 // RETRY
+    g.flow.quick_save_mode = false
+    press_release(mut g, BTN_A)
+    assert g.flow.mode == .FileSelect
+    assert g.session.deaths == 1u16
+    assert g.save.slots[0u64].rupees == 0u8 // not persisted!
+    assert !g.is_save_dirty()
+
+    // Trigger SAVE from GameOverMenu: +1 death (1 -> 2), persists rupees=200, dirty=true
+    g.flow.mode = .GameOverMenu
+    g.flow.game_over_cursor = 1u8 // SAVE
+    g.flow.quick_save_mode = false
+    press_release(mut g, BTN_A)
+    assert g.flow.mode == .FileSelect
+    assert g.session.deaths == 2u16
+    assert g.save.slots[0u64].deaths == 2u16
+    assert g.save.slots[0u64].rupees == 200u8
+    assert g.is_save_dirty()
+
+    // NES Quick-Save: UP+A on Open SubscreenPause -> GameOverMenu -> SAVE with +0 deaths!
+    g.clear_save_dirty()
+    load_slot_into_gameplay(mut g, 0u8)
+    g.session.rupees = 244u8
+    let _ = g.step_frame(BTN_START)
+    step_n(mut g, 44u32, 0u32)
+    assert g.subscreen.phase == .Open
+    let _ = g.step_frame(BTN_UP)
+    let _ = g.step_frame(BTN_UP | BTN_A)
+    let _ = g.step_frame(0u32)
+    assert g.flow.mode == .GameOverMenu
+    assert g.flow.quick_save_mode
+    press_release(mut g, BTN_DOWN) // SAVE
+    press_release(mut g, BTN_A)
+    assert g.flow.mode == .FileSelect
+    assert g.save.slots[0u64].deaths == 2u16 // ZERO death increment!
+    assert g.save.slots[0u64].rupees == 244u8
+    assert g.is_save_dirty()
+
+    // Host bit-8 Quick-Save during Overworld: instant +0 death commit while staying in Overworld
+    g.clear_save_dirty()
+    load_slot_into_gameplay(mut g, 0u8)
+    g.session.rupees = 250u8
+    press_release(mut g, BTN_QUICKSAVE)
+    assert g.flow.mode == .Overworld
+    assert g.save.slots[0u64].deaths == 2u16
+    assert g.save.slots[0u64].rupees == 250u8
+    assert g.is_save_dirty()
+}
+
+// =========================================================================
+// Test 16: Ending Cutscene (300f Auto / Start Skip) -> Credits -> Quest 2
+// =========================================================================
+test "flow_ending_credits_and_q2_conversion" {
+    let g = GameState.new(1u32)
+    register_and_load_slot0(mut g, false)
+    assert g.save.slots[0u64].quest == 1u8
+    g.session.deaths = 7u16
+    g.session.rupees = 150u8
+    g.clear_save_dirty()
+
+    // Auto-advance Ending -> Credits at 300f
+    trigger_ending(mut g)
+    assert g.flow.mode == .Ending
+    assert (g.session.triforce_mask & TRIFORCE_ZELDA_RESCUED_BIT) != 0u16
+    step_n(mut g, 299u32, 0u32)
+    assert g.flow.mode == .Ending
+    let _ = g.step_frame(0u32)
+    assert g.flow.mode == .Credits
+
+    // Also test early Start skip from Ending
+    trigger_ending(mut g)
+    press_release(mut g, BTN_START)
+    assert g.flow.mode == .Credits
+
+    // Start from Credits converts slot 0 to Quest 2, keeps name & deaths, resets items, marks dirty
+    press_release(mut g, BTN_START)
+    assert g.flow.mode == .FileSelect
+    assert g.is_save_dirty()
+    assert g.save.slots[0u64].quest == 2u8
+    assert g.save.slots[0u64].deaths == 7u16
+    assert g.save.slots[0u64].rupees == 0u8
+    assert g.save.slots[0u64].name[0u64] == 76u8 // 'L'
+}
+
+// =========================================================================
+// Test 17: Exact 16-Word Telemetry Bit-Packing (PROJECT.md Contract #3)
+// =========================================================================
+test "telemetry_16_words_bitpacking_exact" {
+    let g = GameState.new(1u32)
+    g.flow.mode = .Dungeon
+    g.room.screen_id = 42u8
+    g.room.dungeon_id = 5u8
+    g.session.quest = 2u8
+    g.player.set_pos_px(136i32, 160i32)
+    g.player.dir = .Left
+    g.player.hp_half = 14u8
+    g.player.max_hp_half = 28u8
+    g.session.rupees = 213u8
+    g.session.keys = 7u8
+    g.session.passives_bitmask = 0xFFu8 // includes PASSIVE_BIT_MAGICAL_KEY
+    g.session.bombs = 11u8
+    g.session.max_bombs = 16u8
+    g.session.triforce_mask = 0x03FFu16
+    g.session.sword = 3u8
+    g.session.shield = 1u8
+    g.session.ring = 2u8
+    g.session.equipped_b = 6u8
+    g.room.active_enemies = 5u8
+    g.room.active_projectiles = 3u8
+    g.frame_count = 0x0000_0003_1234_5678u64
+    g.session.deaths = 19u16
+    g.player.clock_active = true
+    g.player.sword_cursed_perm = true
+    g.room.is_dark = true
+    g.room.is_lit = false
+    g.save.mark_dirty()
+
+    // Short slice rejected cleanly
+    let short_tel: [u32; 15] = [0u32; 15]
+    assert g.read_telemetry(mut short_tel) == 0u32
+
+    let tel: [u32; 16] = [0u32; 16]
+    assert g.read_telemetry(mut tel) == 16u32
+    assert tel[0u64] == 7u32 // Dungeon
+    assert tel[1u64] == 42u32
+    assert tel[2u64] == (5u32 | 0x0100u32) // dungeon 5 + Q2 bit
+    assert tel[3u64] == 136u32
+    assert tel[4u64] == 160u32
+    assert tel[5u64] == 2u32 // Left
+    assert tel[6u64] == 14u32
+    assert tel[7u64] == 28u32
+    assert tel[8u64] == 213u32
+    assert tel[9u64] == (7u32 | 0x0100u32) // keys + MagKey
+    assert tel[10u64] == (11u32 | (16u32 << 8u32))
+    assert tel[11u64] == 0x03FFu32
+    assert tel[12u64] == (3u32 | (1u32 << 3u32) | (2u32 << 5u32) | (0xFFu32 << 8u32))
+    assert tel[13u64] == (6u32 | (5u32 << 8u32) | (3u32 << 16u32))
+    assert tel[14u64] == 0x1234_5678u32
+    let want_w15: u32 = 3u32 | (19u32 << 16u32) | 0x0100_0000u32 | 0x0200_0000u32 | 0x0400_0000u32 | 0x0800_0000u32
+    assert tel[15u64] == want_w15
+}
+
+// =========================================================================
+// Test 18: 2C02 RGBA Rendering, 48 kHz 800-Sample Audio & Determinism
+// =========================================================================
+test "render_2c02_audio_800_and_determinism" {
+    let g1 = GameState.new(42u32)
+    let g2 = GameState.new(42u32)
+    let fb1 = Vec.filled<u8>(FRAMEBUFFER_BYTES_U64, 0u8)
+    let fb2 = Vec.filled<u8>(FRAMEBUFFER_BYTES_U64, 0u8)
+    let pcm1 = Vec.filled<f32>(AUDIO_SAMPLES_PER_FRAME_U64, 0.0f32)
+    let pcm2 = Vec.filled<f32>(AUDIO_SAMPLES_PER_FRAME_U64, 0.0f32)
+
+    // Short framebuffer slice rejected safely
+    let tiny_fb: [u8; 4] = [0u8; 4]
+    assert g1.render_rgba(mut tiny_fb) == 0u32
+
+    // Step Title and verify authentic 2C02 palette colors, alpha == 255, non-blank, non-silent audio
+    let flags1 = g1.step_frame(0u32)
+    let flags2 = g2.step_frame(0u32)
+    assert flags1 == flags2
+    assert (flags1 & (STEP_FLAG_OK | STEP_FLAG_AUDIO_READY)) == (STEP_FLAG_OK | STEP_FLAG_AUDIO_READY)
+
+    assert g1.render_rgba(mut fb1.view_of_mut()) == FRAMEBUFFER_BYTES
+    assert g2.render_rgba(mut fb2.view_of_mut()) == FRAMEBUFFER_BYTES
+    let non_black: u64 = 0u64
+    for i in 0u64..61_440u64 {
+        let off = i * 4u64
+        assert fb1[off] == fb2[off]
+        assert fb1[off + 1u64] == fb2[off + 1u64]
+        assert fb1[off + 2u64] == fb2[off + 2u64]
+        assert fb1[off + 3u64] == 255u8
+        assert is_2c02_rgb(fb1[off], fb1[off + 1u64], fb1[off + 2u64])
+        if fb1[off] != 0u8 || fb1[off + 1u64] != 0u8 || fb1[off + 2u64] != 0u8 {
+            non_black += 1u64
+        }
+    }
+    assert non_black > 5000u64
+
+    // Drain audio and assert bounds [-1.0, 1.0], non-zero variance, exact determinism
+    assert g1.drain_audio(mut pcm1.view_of_mut()) == AUDIO_SAMPLES_PER_FRAME
+    assert g2.drain_audio(mut pcm2.view_of_mut()) == AUDIO_SAMPLES_PER_FRAME
+    let min_v: f32 = 2.0f32
+    let max_v: f32 = -2.0f32
+    for i in 0u64..AUDIO_SAMPLES_PER_FRAME_U64 {
+        let v = pcm1[i]
+        assert v == pcm2[i]
+        assert std.f32.is_finite(v)
+        assert v >= -1.0f32 && v <= 1.0f32
+        if v < min_v { min_v = v }
+        if v > max_v { max_v = v }
+    }
+    assert max_v > min_v
+
+    // Ring buffer overflow safety (5 frames = 4000 > 3200 capacity -> caps cleanly at 3200)
+    step_n(mut g1, 5u32, 0u32)
+    assert g1.audio.count == AUDIO_RING_CAPACITY
+    let big_pcm = Vec.filled<f32>(4000u64, 0.0f32)
+    assert g1.drain_audio(mut big_pcm.view_of_mut()) == AUDIO_RING_CAPACITY
+    assert g1.audio.count == 0u32
+
+    // Distinct visual output across Title vs FileSelect vs Overworld
+    let fb_fs = Vec.filled<u8>(FRAMEBUFFER_BYTES_U64, 0u8)
+    press_release(mut g1, BTN_START)
+    assert g1.flow.mode == .FileSelect
+    assert g1.render_rgba(mut fb_fs.view_of_mut()) == FRAMEBUFFER_BYTES
+    let diff_count: u64 = 0u64
+    for i in 0u64..FRAMEBUFFER_BYTES_U64 {
+        if fb1[i] != fb_fs[i] {
+            diff_count += 1u64
+        }
+    }
+    assert diff_count > 10_000u64
+}
+
+// =========================================================================
+// Test 19: Strict Zero Per-Frame Heap Allocation Proof (@budget)
+// =========================================================================
+test "hot_loop_zero_heap_allocations_budget" {
+    let g = GameState.new(7u32)
+    register_and_load_slot0(mut g, false)
+    let fb = Vec.filled<u8>(FRAMEBUFFER_BYTES_U64, 0u8)
+    let pcm = Vec.filled<f32>(AUDIO_SAMPLES_PER_FRAME_U64, 0.0f32)
+    let tel: [u32; 16] = [0u32; 16]
+    let sram = Vec.filled<u8>(SAVE_RAM_BYTES_U64, 0u8)
+
+    // Drain any buffered samples from setup so each frame drains exact 800
+    let drain_tmp = Vec.filled<f32>(AUDIO_RING_CAPACITY_U64, 0.0f32)
+    let _ = g.drain_audio(mut drain_tmp.view_of_mut())
+
+    let before = std.perf.heap_allocs()
+    let ran = run_hot_loop_zero_alloc(
+        mut g,
+        mut fb.view_of_mut(),
+        mut pcm.view_of_mut(),
+        mut tel,
+        mut sram.view_of_mut(),
+    )
+    let after = std.perf.heap_allocs()
+    assert ran == 120u32
+    assert after == before
+}
+
+// =========================================================================
+// Test 20: Regression (Defect 1) — Dungeon 32 px Auto-Walk Ignores START,
+//          SELECT, BTN_QUICKSAVE, and Damage Across All 4 Directions
+// =========================================================================
+test "dungeon_scroll_autowalk_ignores_pause_quicksave_and_damage" {
+    let g = GameState.new(1u32)
+    register_and_load_slot0(mut g, false)
+    g.clear_save_dirty()
+    g.session.rupees = 123u8
+
+    // Enter Dungeon room 27 (row 3, col 3) and scroll North into room 19
+    g.flow.mode = .Dungeon
+    g.room.dungeon_id = 1u8
+    g.room.screen_id = 27u8
+    g.room.dungeon_entry_screen = 27u8
+    load_room_layout(mut g, 1u8, 27u8)
+    g.player.set_pos_px(120i32, 64i32)
+
+    let _ = g.step_frame(BTN_UP)
+    assert g.flow.mode == .ScrollTransition
+    step_n(mut g, 44u32, 0u32)
+    assert g.flow.mode == .Dungeon
+    assert g.room.screen_id == 19u8
+    assert g.player.autowalk_fp == DUNGEON_AUTOWALK_FP
+    assert g.player.y_px() == 224i32
+
+    // Frame 1 of auto-walk: BTN_START MUST be ignored (stay in Dungeon, never SubscreenPause)
+    let _ = g.step_frame(BTN_START)
+    assert g.flow.mode == .Dungeon
+    assert g.subscreen.phase == .Closed
+
+    // Frame 2 of auto-walk: BTN_SELECT MUST be ignored (never SelectFreeze)
+    let _ = g.step_frame(BTN_SELECT)
+    assert g.flow.mode == .Dungeon
+
+    // Frame 3 of auto-walk: BTN_QUICKSAVE MUST be ignored (no SRAM write or dirty flag)
+    let _ = g.step_frame(BTN_QUICKSAVE)
+    assert g.flow.mode == .Dungeon
+    assert !g.is_save_dirty()
+    assert g.save.slots[0u64].rupees == 0u8
+
+    // Damage & knockback MUST be rejected during doorway auto-walk
+    assert !apply_player_damage(mut g, 2u8, .Down, 6u8)
+    assert g.player.hp_half == 6u8
+    assert g.player.iframes == 0u16
+    assert g.player.knockback_frames == 0u8
+    assert g.flow.mode == .Dungeon
+
+    // Remaining 19 frames (3 + 19 = 22 = ceil(32 / 1.5)) under hostile START|SELECT|QUICKSAVE|DOWN
+    for f in 0u32..19u32 {
+        let hostile = if (f & 1u32) == 0u32 {
+            BTN_START | BTN_SELECT | BTN_QUICKSAVE | BTN_DOWN
+        } else {
+            BTN_DOWN
+        }
+        let _ = g.step_frame(hostile)
+        assert g.flow.mode == .Dungeon
+        assert !g.is_save_dirty()
+        if g.player.autowalk_fp > 0i32 {
+            assert !apply_player_damage(mut g, 2u8, .Down, 4u8)
+        }
+    }
+    assert g.player.autowalk_fp == 0i32
+    assert g.player.y_px() == 192i32 // exact 224 - 32 = 192
+
+    // Holding SELECT continuously from the final auto-walk frame does NOT spuriously fire SelectFreeze
+    let _ = g.step_frame(BTN_SELECT)
+    assert g.flow.mode == .Dungeon
+    let _ = g.step_frame(0u32)
+
+    // Once auto-walk finishes and buttons are freshly pressed, SELECT, QUICKSAVE, damage, and START work normally
+    press_release(mut g, BTN_SELECT)
+    assert g.flow.mode == .SelectFreeze
+    press_release(mut g, BTN_SELECT)
+    assert g.flow.mode == .Dungeon
+
+    press_release(mut g, BTN_QUICKSAVE)
+    assert g.is_save_dirty()
+    assert g.save.slots[0u64].rupees == 123u8
+
+    assert apply_player_damage(mut g, 2u8, .Down, 2u8)
+    assert g.player.hp_half == 4u8
+    assert g.player.iframes == LINK_IFRAMES
+
+    press_release(mut g, BTN_START)
+    assert g.flow.mode == .SubscreenPause
+}
+
+// =========================================================================
+// Test 21: Regression (Defect 2) — Partial Solid Tiles on All 4 Screen Edges
+//          Never Bypass Collision to Trigger Out-of-Edge Scroll
+// =========================================================================
+test "player_edge_partial_solid_blocks_scroll_all_four_edges" {
+    let g = GameState.new(1u32)
+    register_and_load_slot0(mut g, false)
+
+    // --- 1. North Edge (ty = 0, pressing UP from screen 119 which has north neighbor 103) ---
+    let north_blockers: [TileKind; 3] = [.TopHalfSolid, .SlopeTopLeft, .SlopeTopRight]
+    for bi in 0u64..3u64 {
+        g.flow.mode = .Overworld
+        g.room.dungeon_id = 0u8
+        g.room.screen_id = 119u8
+        for i in 0u64..ROOM_TILE_COUNT {
+            g.room_tiles[i] = TileKind.Floor.to_u8()
+        }
+        g.room_tiles[0u64 * 16u64 + 7u64] = north_blockers[bi].to_u8()
+
+        // Standing directly below the top half at py = 64: feet [72..79] are clear, py = 63 hits solid!
+        g.player.set_pos_px(112i32, 64i32)
+        assert !collides_terrain(g.room_tiles.view_of(), 112i32, 64i32)
+        assert collides_terrain(g.room_tiles.view_of(), 112i32, 63i32)
+        step_n(mut g, 6u32, BTN_UP)
+        assert g.flow.mode == .Overworld
+        assert g.room.screen_id == 119u8
+        assert g.player.y_px() == 64i32
+
+        // Approaching from py = 72 (and fractional 64.5 px) clamps flush at py = 64 without scrolling
+        g.player.set_pos_px(112i32, 72i32)
+        step_n(mut g, 12u32, BTN_UP)
+        assert g.flow.mode == .Overworld
+        assert g.room.screen_id == 119u8
+        assert g.player.y_px() == 64i32
+
+        g.player.x_fp = 112i32 << FP_SHIFT
+        g.player.y_fp = (64i32 << FP_SHIFT) + 128i32 // 64.5 px -> raw_y = 63.0 px
+        let _ = g.step_frame(BTN_UP)
+        assert g.flow.mode == .Overworld
+        assert g.room.screen_id == 119u8
+        assert g.player.y_px() == 64i32
+    }
+
+    // North Edge open half: SlopeTopLeft at (tx=7, ty=0), Floor at (tx=8, ty=0);
+    // at px=120 Link only covers tx=7 TR (open) + tx=8 TL (open), so UP validly scrolls!
+    g.room.screen_id = 119u8
+    for i in 0u64..ROOM_TILE_COUNT {
+        g.room_tiles[i] = TileKind.Floor.to_u8()
+    }
+    g.room_tiles[0u64 * 16u64 + 7u64] = TileKind.SlopeTopLeft.to_u8()
+    g.player.set_pos_px(120i32, 64i32)
+    let _ = g.step_frame(BTN_UP)
+    assert g.flow.mode == .ScrollTransition
+    assert g.scroll.dir == .Up
+    assert g.scroll.to_screen == 103u8
+
+    // --- 2. South Edge (ty = 10, pressing DOWN from screen 103 which has south neighbor 119) ---
+    let south_blockers: [TileKind; 3] = [.BottomHalfSolid, .SlopeBottomLeft, .SlopeBottomRight]
+    for bi in 0u64..3u64 {
+        g.flow.mode = .Overworld
+        g.scroll.active = false
+        g.room.screen_id = 103u8
+        for i in 0u64..ROOM_TILE_COUNT {
+            g.room_tiles[i] = TileKind.Floor.to_u8()
+        }
+        g.room_tiles[10u64 * 16u64 + 7u64] = south_blockers[bi].to_u8()
+
+        // Walking down stops flush at py = 216 (feet [224..231], top half of ty=10), never scrolling
+        g.player.set_pos_px(112i32, 208i32)
+        step_n(mut g, 12u32, BTN_DOWN)
+        assert g.flow.mode == .Overworld
+        assert g.room.screen_id == 103u8
+        assert g.player.y_px() == 216i32
+
+        // Even if placed on edge at py = 224, DOWN must NOT bypass collision into scroll
+        g.player.set_pos_px(112i32, 224i32)
+        let _ = g.step_frame(BTN_DOWN)
+        assert g.flow.mode == .Overworld
+        assert g.room.screen_id == 103u8
+    }
+
+    // --- 3. West Edge (tx = 0, pressing LEFT from screen 119 which has west neighbor 118) ---
+    g.flow.mode = .Overworld
+    g.scroll.active = false
+    g.room.screen_id = 119u8
+    for i in 0u64..ROOM_TILE_COUNT {
+        g.room_tiles[i] = TileKind.Floor.to_u8()
+    }
+    // At py = 144, feet cover bottom half (BL+BR) of ty = 5.
+    // SlopeBottomLeft (BL solid) blocks walking left at px = 8 and blocks edge scroll at px = 0!
+    g.room_tiles[5u64 * 16u64 + 0u64] = TileKind.SlopeBottomLeft.to_u8()
+    g.player.set_pos_px(16i32, 144i32)
+    step_n(mut g, 12u32, BTN_LEFT)
+    assert g.flow.mode == .Overworld
+    assert g.room.screen_id == 119u8
+    assert g.player.x_px() == 8i32
+
+    g.player.set_pos_px(0i32, 144i32)
+    let _ = g.step_frame(BTN_LEFT)
+    assert g.flow.mode == .Overworld
+    assert g.room.screen_id == 119u8
+
+    // SlopeTopLeft (TL solid only) at (tx=0, ty=5): feet at py=144 are in BL+BR (open!),
+    // so LEFT from px=0 validly scrolls West to screen 118 (verifying negative raw_x_fp >> 8)
+    g.room_tiles[5u64 * 16u64 + 0u64] = TileKind.SlopeTopLeft.to_u8()
+    g.player.set_pos_px(0i32, 144i32)
+    let _ = g.step_frame(BTN_LEFT)
+    assert g.flow.mode == .ScrollTransition
+    assert g.scroll.dir == .Left
+    assert g.scroll.to_screen == 118u8
+
+    // --- 4. East Edge (tx = 15, pressing RIGHT from screen 119 which has east neighbor 120) ---
+    g.flow.mode = .Overworld
+    g.scroll.active = false
+    g.room.screen_id = 119u8
+    for i in 0u64..ROOM_TILE_COUNT {
+        g.room_tiles[i] = TileKind.Floor.to_u8()
+    }
+    // SlopeBottomRight (BR solid) at (tx=15, ty=5) blocks walking right at px = 232 and edge scroll at px = 240!
+    g.room_tiles[5u64 * 16u64 + 15u64] = TileKind.SlopeBottomRight.to_u8()
+    g.player.set_pos_px(224i32, 144i32)
+    step_n(mut g, 12u32, BTN_RIGHT)
+    assert g.flow.mode == .Overworld
+    assert g.room.screen_id == 119u8
+    assert g.player.x_px() == 232i32
+
+    g.player.set_pos_px(240i32, 144i32)
+    let _ = g.step_frame(BTN_RIGHT)
+    assert g.flow.mode == .Overworld
+    assert g.room.screen_id == 119u8
+
+    // SlopeTopRight (TR solid only) at (tx=15, ty=5): feet at py=144 are in BL+BR (open!) -> scrolls East!
+    g.room_tiles[5u64 * 16u64 + 15u64] = TileKind.SlopeTopRight.to_u8()
+    g.player.set_pos_px(240i32, 144i32)
+    let _ = g.step_frame(BTN_RIGHT)
+    assert g.flow.mode == .ScrollTransition
+    assert g.scroll.dir == .Right
+    assert g.scroll.to_screen == 120u8
+}
+
+// =========================================================================
+// Test 22: Regression (Defect 3) — 6-Screen History Reclaims Freed !valid
+//          Slots After reset_dungeon_history and Preserves Exact FIFO Order
+// =========================================================================
+test "screen_enemy_history_reclaims_freed_slots_and_preserves_fifo" {
+    let g = GameState.new(1u32)
+
+    // Case A (Challenger 2 exact repro): 4 OW + 2 Dungeon -> reset_dungeon_history -> +2 OW
+    clear_screen_history(mut g)
+    for s in 0u8..4u8 {
+        record_screen_exit(mut g, 0u8, 20u8 + s, 2u8, 5u8)
+    }
+    record_screen_exit(mut g, 1u8, 1u8, 3u8, 5u8)
+    record_screen_exit(mut g, 1u8, 2u8, 1u8, 5u8)
+    reset_dungeon_history(mut g)
+    assert lookup_screen_enemies(g, 1u8, 1u8).is_none()
+    assert lookup_screen_enemies(g, 1u8, 2u8).is_none()
+
+    record_screen_exit(mut g, 0u8, 24u8, 2u8, 5u8)
+    record_screen_exit(mut g, 0u8, 25u8, 2u8, 5u8)
+
+    // ALL 6 Overworld screens (20..=25) MUST be retained (valid_count == 6)
+    let valid_a: u64 = 0u64
+    for i in 0u64..SCREEN_HISTORY_CAP {
+        if g.screen_history[i].valid {
+            valid_a += 1u64
+        }
+    }
+    assert valid_a == 6u64
+    for s in 20u8..=25u8 {
+        assert lookup_screen_enemies(g, 0u8, s).is_some()
+    }
+    // 7th distinct screen evicts exact oldest (OW 20), keeping 21..=26
+    record_screen_exit(mut g, 0u8, 26u8, 1u8, 4u8)
+    assert lookup_screen_enemies(g, 0u8, 20u8).is_none()
+    for s in 21u8..=26u8 {
+        assert lookup_screen_enemies(g, 0u8, s).is_some()
+    }
+
+    // Case B (Interleaved Dungeon first, then OW): D1, D2, OW10..13 -> reset -> OW14, OW15 -> OW16
+    clear_screen_history(mut g)
+    record_screen_exit(mut g, 1u8, 1u8, 2u8, 4u8)
+    record_screen_exit(mut g, 1u8, 2u8, 2u8, 4u8)
+    for s in 10u8..=13u8 {
+        record_screen_exit(mut g, 0u8, s, 1u8, 4u8)
+    }
+    reset_dungeon_history(mut g)
+    record_screen_exit(mut g, 0u8, 14u8, 1u8, 4u8)
+    record_screen_exit(mut g, 0u8, 15u8, 1u8, 4u8)
+    for s in 10u8..=15u8 {
+        assert lookup_screen_enemies(g, 0u8, s).is_some()
+    }
+    // Next insert MUST evict oldest surviving OW10 (NOT newer OW14!)
+    record_screen_exit(mut g, 0u8, 16u8, 1u8, 4u8)
+    assert lookup_screen_enemies(g, 0u8, 10u8).is_none()
+    for s in 11u8..=16u8 {
+        assert lookup_screen_enemies(g, 0u8, s).is_some()
+    }
+
+    // Case C (Wraparound + second dungeon reset preserves chronological order across boundary)
+    record_screen_exit(mut g, 2u8, 7u8, 3u8, 4u8) // evicts OW11; live oldest..newest = OW12..16, D2:7
+    assert lookup_screen_enemies(g, 0u8, 11u8).is_none()
+    reset_dungeon_history(mut g) // drops D2:7, keeps OW12..16 (5 slots), 1 free slot
+    record_screen_exit(mut g, 0u8, 17u8, 0u8, 4u8) // fills 6th slot without evicting OW12
+    for s in 12u8..=17u8 {
+        assert lookup_screen_enemies(g, 0u8, s).is_some()
+    }
+    record_screen_exit(mut g, 0u8, 18u8, 2u8, 4u8) // evicts exact oldest OW12
+    assert lookup_screen_enemies(g, 0u8, 12u8).is_none()
+    for s in 13u8..=18u8 {
+        assert lookup_screen_enemies(g, 0u8, s).is_some()
+    }
+
+    // Case D (Out-of-band manual slot invalidation is reclaimed without evicting live entries)
+    g.screen_history[3u64].valid = false
+    let evicted_screen = g.screen_history[3u64].screen_id
+    record_screen_exit(mut g, 0u8, 90u8, 1u8, 3u8)
+    assert lookup_screen_enemies(g, 0u8, 90u8).is_some()
+    let valid_d: u64 = 0u64
+    for i in 0u64..SCREEN_HISTORY_CAP {
+        if g.screen_history[i].valid {
+            valid_d += 1u64
+        }
+    }
+    assert valid_d == 6u64
+    assert lookup_screen_enemies(g, 0u8, evicted_screen).is_none()
+}

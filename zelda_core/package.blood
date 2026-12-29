@@ -1,0 +1,5 @@
+Package {
+    name: "zelda_core"
+    caps: []
+    test_caps: []
+}

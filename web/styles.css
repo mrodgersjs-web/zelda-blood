@@ -1,0 +1,1170 @@
+/* ==========================================================================
+   The Legend of Zelda (Blood NES) — Cross-Platform Mobile-First Console Shell
+   Zero external fonts/CDNs · Solid panels (no blur filters over canvas) · >=44px targets
+   Unified theme #0d0e12 · Zero overflow & zero AABB overlap across all viewports
+   ========================================================================== */
+
+:root {
+  --bg-shell: #0d0e12;
+  --bg-chassis: #171921;
+  --bg-surface: #1f222e;
+  --bg-bezel: #07080b;
+  --border-subtle: #2c3040;
+  --border-strong: #41475c;
+
+  --fg-primary: #ece7d8;     /* Warm bone (14.3:1 on --bg-chassis) */
+  --fg-muted: #a4abbc;       /* WCAG AAA secondary text (7.4:1 on --bg-chassis) */
+
+  --accent-gold: #e2b64d;    /* Triforce gold — active state & accent */
+  --focus-ring: #f4c84c;     /* >10:1 focus indicator */
+
+  --dpad-body: #262936;
+  --dpad-edge: #3c4257;
+  --dpad-well: #101218;
+
+  --btn-crimson: #b91c2e;    /* NES A/B crimson (#fff7f2 text = 6.1:1) */
+  --btn-crimson-edge: #df374a;
+  --btn-crimson-active: #e0283d;
+
+  --pill-cap: #323746;
+  --pill-edge: #4e556b;
+  --pill-active: #5e6782;
+
+  --target-min: 44px;
+  --dpad-size: 136px;
+  --ab-btn-size: 60px;
+  --ab-cluster-w: 132px;
+  --ab-cluster-h: 92px;
+
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+
+  --font-ui: ui-monospace, "SF Mono", "Cascadia Mono", "Roboto Mono", Menlo, Consolas, monospace;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100dvw;
+  height: 100dvh;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background-color: var(--bg-shell);
+  color: var(--fg-primary);
+  font-family: var(--font-ui);
+  -webkit-text-size-adjust: 100%;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: none;
+}
+
+/* Visually hidden utility (accessible to VoiceOver / TalkBack) */
+.visually-hidden {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+/* Unified high-contrast focus indicator (never removed; forced-colors safe) */
+:where(button, canvas, [tabindex="0"]):focus-visible,
+.util-file-btn:focus-within {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* ==========================================================================
+   Root App Shell — Default: Mobile Portrait (3 rows: utils / stage / deck)
+   ========================================================================== */
+.app-shell {
+  width: 100dvw;
+  height: 100dvh;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
+  background: var(--bg-shell);
+  overflow: hidden;
+}
+
+/* --- Top Utility Bar --- */
+.shell-utils {
+  grid-column: 1;
+  grid-row: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: max(4px, var(--safe-top));
+  padding-bottom: 4px;
+  padding-left: max(8px, var(--safe-left));
+  padding-right: max(8px, var(--safe-right));
+  background: var(--bg-chassis);
+  border-bottom: 1px solid var(--border-subtle);
+  min-block-size: calc(52px + var(--safe-top));
+}
+
+.brand-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  color: var(--fg-primary);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+}
+
+.util-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.util-group-left {
+  margin-left: auto;
+}
+
+.util-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--target-min);
+  min-height: var(--target-min);
+  width: var(--target-min);
+  height: var(--target-min);
+  padding: 0;
+  margin: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--bg-surface);
+  color: var(--fg-primary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  touch-action: manipulation;
+  flex-shrink: 0;
+}
+
+.util-btn:active {
+  background: #2b3042;
+}
+
+.util-btn[aria-pressed="true"] {
+  border-color: var(--accent-gold);
+  background: #28251d;
+  color: var(--accent-gold);
+}
+
+/* Audio state visual redundancy (icon + status indicator dot; never color-only) */
+#btn-mute .icon-sound-off {
+  display: none;
+}
+#btn-mute[data-audio-state="muted"] .icon-sound-on,
+#btn-mute[data-audio-state="suspended"] .icon-sound-on,
+#btn-mute[data-audio-state="interrupted"] .icon-sound-on,
+#btn-mute[data-audio-state="unavailable"] .icon-sound-on {
+  display: none;
+}
+#btn-mute[data-audio-state="muted"] .icon-sound-off,
+#btn-mute[data-audio-state="suspended"] .icon-sound-off,
+#btn-mute[data-audio-state="interrupted"] .icon-sound-off,
+#btn-mute[data-audio-state="unavailable"] .icon-sound-off {
+  display: block;
+}
+
+.util-badge {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: transparent;
+}
+#btn-mute[data-audio-state="running"] .util-badge {
+  background: #4ade80;
+}
+#btn-mute[data-audio-state="suspended"] .util-badge,
+#btn-mute[data-audio-state="interrupted"] .util-badge {
+  background: var(--accent-gold);
+}
+
+/* Accessible >=44x44 file input overlay inside <label> (exact 44x44 padding box) */
+.util-file-btn {
+  border: 0;
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+  overflow: hidden;
+}
+#input-save-import {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-width: var(--target-min);
+  min-height: var(--target-min);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  cursor: pointer;
+  font-size: 0;
+}
+
+/* --- Center Screen Stage & Crisp Pixelated Canvas --- */
+.screen-stage {
+  grid-column: 1;
+  grid-row: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px max(8px, var(--safe-right)) 4px max(8px, var(--safe-left));
+  min-width: 0;
+  min-height: 0;
+}
+
+.canvas-bezel {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  max-height: 100%;
+  background: var(--bg-bezel);
+  border: 2px solid var(--border-subtle);
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: inset 0 0 0 1px #000000;
+}
+
+#game-canvas {
+  display: block;
+  width: min(
+    calc(100dvw - 20px - var(--safe-left) - var(--safe-right)),
+    calc((100dvh - 276px - var(--safe-top) - var(--safe-bottom)) * 256 / 240)
+  );
+  height: auto;
+  aspect-ratio: 256 / 240;
+  max-width: 100%;
+  /* Portrait safety ceiling guarantees >=204px for virtual gamepad even on short screens */
+  max-height: calc(100dvh - 276px - var(--safe-top) - var(--safe-bottom));
+  background: #000000;
+  image-rendering: -moz-crisp-edges;
+  image-rendering: -webkit-optimize-contrast;
+  image-rendering: crisp-edges;
+  image-rendering: pixelated;
+  touch-action: none;
+}
+
+.app-shell[data-aspect="crt"] #game-canvas {
+  width: min(
+    calc(100dvw - 20px - var(--safe-left) - var(--safe-right)),
+    calc((100dvh - 276px - var(--safe-top) - var(--safe-bottom)) * 4 / 3)
+  );
+  aspect-ratio: 4 / 3;
+}
+
+/* Solid overlays over bezel (no live blur filters over canvas) */
+.loading-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  background: #101219;
+  color: var(--fg-primary);
+  text-align: center;
+}
+
+.loading-text {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--fg-primary);
+}
+
+.loading-track {
+  width: min(200px, 76%);
+  height: 8px;
+  border-radius: 999px;
+  background: #232736;
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.loading-fill {
+  width: 100%;
+  height: 100%;
+  background: var(--accent-gold);
+  transform-origin: left center;
+  transform: scaleX(0);
+}
+
+.audio-hint {
+  position: absolute;
+  bottom: 5px;
+  left: 50%;
+  z-index: 10;
+  transform: translateX(-50%);
+  padding: 3px 10px;
+  border: 1px solid var(--accent-gold);
+  border-radius: 999px;
+  background: #141722;
+  color: var(--fg-primary);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.status-toast {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  z-index: 25;
+  transform: translateX(-50%);
+  max-width: calc(100% - 16px);
+  min-height: 44px;
+  padding: 0 4px 0 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--accent-gold);
+  border-radius: 8px;
+  background: #141722;
+  color: var(--fg-primary);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.status-toast[data-level="error"] {
+  border-color: var(--btn-crimson-edge);
+}
+
+.status-toast[data-level="success"] {
+  border-color: #4ade80;
+}
+
+.status-toast-text {
+  padding: 6px 0;
+  overflow-wrap: break-word;
+}
+
+.status-toast-dismiss {
+  min-width: 44px;
+  min-height: 44px;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-primary);
+  font-family: inherit;
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.status-toast-dismiss:active {
+  background: #252a3a;
+}
+
+.error-card {
+  position: absolute;
+  inset: 8px;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  border: 2px solid var(--btn-crimson-edge);
+  border-radius: 8px;
+  background: #13151e;
+  color: var(--fg-primary);
+  text-align: center;
+}
+
+.loading-overlay[hidden],
+.error-card[hidden],
+.status-toast[hidden],
+.audio-hint[hidden] {
+  display: none;
+}
+
+.error-card h2 {
+  margin: 0;
+  font-size: 15px;
+  text-wrap: balance;
+}
+
+.error-card p {
+  margin: 0;
+  font-size: 12px;
+  color: var(--fg-muted);
+  overflow-wrap: break-word;
+  text-wrap: pretty;
+}
+
+.error-retry-btn {
+  min-width: 100px;
+  min-height: 44px;
+  padding: 8px 16px;
+  border: 1px solid var(--accent-gold);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  color: var(--fg-primary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+/* ==========================================================================
+   Virtual NES Controller Deck — Portrait Layout
+   ========================================================================== */
+.gamepad-deck {
+  grid-column: 1;
+  grid-row: 3;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  padding-bottom: max(8px, var(--safe-bottom));
+  padding-left: max(12px, var(--safe-left));
+  padding-right: max(12px, var(--safe-right));
+  background: var(--bg-chassis);
+  border-top: 1px solid var(--border-subtle);
+  min-height: 0;
+  touch-action: none;
+}
+
+.deck-left {
+  grid-column: 1;
+  grid-row: 1;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  padding-left: 4px;
+}
+
+.deck-right {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-right: 4px;
+}
+
+.deck-meta-left {
+  grid-column: 1;
+  grid-row: 2;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  transform: translateX(30px);
+}
+
+.deck-meta-right {
+  grid-column: 2;
+  grid-row: 2;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  transform: translateX(30px);
+}
+
+/* --- Tactile 4-Way D-Pad Cross --- */
+.dpad {
+  position: relative;
+  width: var(--dpad-size);
+  height: var(--dpad-size);
+  border-radius: 50%;
+  background: var(--dpad-well);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+  flex-shrink: 0;
+}
+
+.dpad-cross {
+  position: relative;
+  width: 86%;
+  height: 86%;
+  pointer-events: none;
+}
+
+.dpad-arm {
+  position: absolute;
+  background: var(--dpad-body);
+  border: 1px solid var(--dpad-edge);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.dpad-arm-up {
+  top: 0;
+  left: 33%;
+  width: 34%;
+  height: 37%;
+  border-radius: 6px 6px 0 0;
+  border-bottom: 0;
+}
+.dpad-arm-down {
+  bottom: 0;
+  left: 33%;
+  width: 34%;
+  height: 37%;
+  border-radius: 0 0 6px 6px;
+  border-top: 0;
+}
+.dpad-arm-left {
+  left: 0;
+  top: 33%;
+  width: 37%;
+  height: 34%;
+  border-radius: 6px 0 0 6px;
+  border-right: 0;
+}
+.dpad-arm-right {
+  right: 0;
+  top: 33%;
+  width: 37%;
+  height: 34%;
+  border-radius: 0 6px 6px 0;
+  border-left: 0;
+}
+
+.dpad-pivot {
+  position: absolute;
+  top: 33%;
+  left: 33%;
+  width: 34%;
+  height: 34%;
+  background: var(--dpad-body);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.dpad-pivot::after {
+  content: "";
+  width: 58%;
+  height: 58%;
+  border-radius: 50%;
+  background: #1b1e28;
+  border: 1px solid #303547;
+}
+
+.dpad-chevron {
+  width: 0;
+  height: 0;
+  border-style: solid;
+}
+.dpad-arm-up .dpad-chevron {
+  border-width: 0 6px 8px 6px;
+  border-color: transparent transparent var(--fg-muted) transparent;
+}
+.dpad-arm-down .dpad-chevron {
+  border-width: 8px 6px 0 6px;
+  border-color: var(--fg-muted) transparent transparent transparent;
+}
+.dpad-arm-left .dpad-chevron {
+  border-width: 6px 8px 6px 0;
+  border-color: transparent var(--fg-muted) transparent transparent;
+}
+.dpad-arm-right .dpad-chevron {
+  border-width: 6px 0 6px 8px;
+  border-color: transparent transparent transparent var(--fg-muted);
+}
+
+/* Active D-pad directional glow + chevron contrast boost */
+.dpad[data-active-dir="up"] .dpad-arm-up,
+.dpad[data-active-dir="down"] .dpad-arm-down,
+.dpad[data-active-dir="left"] .dpad-arm-left,
+.dpad[data-active-dir="right"] .dpad-arm-right {
+  background: #3d3524;
+  border-color: var(--accent-gold);
+}
+.dpad[data-active-dir="up"] .dpad-arm-up .dpad-chevron {
+  border-bottom-color: var(--accent-gold);
+}
+.dpad[data-active-dir="down"] .dpad-arm-down .dpad-chevron {
+  border-top-color: var(--accent-gold);
+}
+.dpad[data-active-dir="left"] .dpad-arm-left .dpad-chevron {
+  border-right-color: var(--accent-gold);
+}
+.dpad[data-active-dir="right"] .dpad-arm-right .dpad-chevron {
+  border-left-color: var(--accent-gold);
+}
+
+/* --- Sculpted Crimson B / A Action Cluster (Zero AABB Overlap) --- */
+.ab-cluster {
+  position: relative;
+  width: var(--ab-cluster-w);
+  height: var(--ab-cluster-h);
+  touch-action: none;
+  flex-shrink: 0;
+}
+
+.action-btn {
+  position: absolute;
+  width: var(--ab-btn-size);
+  height: var(--ab-btn-size);
+  min-width: var(--target-min);
+  min-height: var(--target-min);
+  padding: 4px;
+  margin: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 50%;
+  background: var(--dpad-well);
+  cursor: pointer;
+  touch-action: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Angled NES/Game Boy placement: B bottom-left, A top-right, >=12px horizontal AABB gap */
+.action-btn-b {
+  left: 0;
+  bottom: 0;
+}
+.action-btn-a {
+  right: 0;
+  top: 0;
+}
+
+.action-cap {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  background: var(--btn-crimson);
+  border: 2px solid var(--btn-crimson-edge);
+  color: #fff7f2;
+  font-family: var(--font-ui);
+  font-size: 20px;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: inset 0 -3px 0 rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+
+.action-btn[data-pressed="true"] .action-cap {
+  background: var(--btn-crimson-active);
+  border-color: var(--accent-gold);
+  box-shadow: inset 0 2px 0 rgba(0, 0, 0, 0.35);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .action-btn[data-pressed="true"] .action-cap {
+    transform: translateY(1.5px) scale(0.96);
+  }
+}
+
+/* --- Matte Rubber Pill Buttons (SELECT / SAVE / START) — Real Border Box >= 44px Tall --- */
+.pill-btn {
+  min-width: 62px;
+  min-height: var(--target-min);
+  height: var(--target-min);
+  padding: 6px 8px;
+  margin: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--fg-muted);
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+  touch-action: none;
+  flex-shrink: 0;
+}
+
+.pill-btn-start {
+  min-width: 72px;
+}
+
+.pill-cap {
+  width: 44px;
+  height: 13px;
+  border-radius: 999px;
+  background: var(--pill-cap);
+  border: 1.5px solid var(--pill-edge);
+  box-shadow: inset 0 -2px 0 rgba(0, 0, 0, 0.4);
+  pointer-events: none;
+}
+
+.pill-btn-save .pill-cap {
+  border-color: #6f623d;
+}
+
+.pill-label {
+  font-family: var(--font-ui);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  line-height: 1;
+  color: var(--fg-primary);
+  pointer-events: none;
+}
+
+.pill-btn[data-pressed="true"] .pill-cap {
+  background: var(--pill-active);
+  border-color: var(--accent-gold);
+  box-shadow: inset 0 1px 0 rgba(0, 0, 0, 0.45);
+}
+.pill-btn[data-pressed="true"] .pill-label {
+  color: var(--accent-gold);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .pill-btn[data-pressed="true"] .pill-cap {
+    transform: translateY(1px);
+  }
+}
+
+/* Desktop hint bar hidden on mobile by default */
+.desktop-hints {
+  display: none;
+}
+
+/* ==========================================================================
+   Tall Portrait Phones (e.g. Pixel 7 412x839, iPhone 15 Pro PWA 393x852)
+   ========================================================================== */
+@media (orientation: portrait) and (min-height: 760px) and (min-width: 390px) {
+  :root {
+    --dpad-size: 148px;
+    --ab-btn-size: 64px;
+    --ab-cluster-w: 144px;
+    --ab-cluster-h: 100px;
+  }
+}
+
+/* ==========================================================================
+   Compact / Narrow Portrait Phones (360x740 and WCAG 1.4.10 320px Reflow)
+   ========================================================================== */
+@media (orientation: portrait) and (max-width: 380px) {
+  .shell-utils {
+    gap: 4px;
+    padding-left: max(6px, var(--safe-left));
+    padding-right: max(6px, var(--safe-right));
+  }
+  .util-group {
+    gap: 4px;
+  }
+  .brand-text {
+    font-size: 11px;
+    letter-spacing: 0.06em;
+  }
+}
+
+@media (orientation: portrait) and (max-width: 340px) {
+  :root {
+    --dpad-size: 124px;
+    --ab-btn-size: 56px;
+    --ab-cluster-w: 124px;
+    --ab-cluster-h: 86px;
+  }
+  .brand-badge {
+    display: none;
+  }
+  .util-group-left {
+    margin-left: 0;
+  }
+}
+
+/* ==========================================================================
+   Mobile Landscape — 3-Column x 3-Row Switch-Style Handheld Layout
+   Covers 734x343, 852x393, 863x360, 915x412 with FULL 100dvh canvas height
+   ========================================================================== */
+@media (orientation: landscape) and (max-height: 540px) {
+  :root {
+    --dpad-size: clamp(124px, 34dvh, 144px);
+    --ab-btn-size: 58px;
+    --ab-cluster-w: 128px;
+    --ab-cluster-h: 88px;
+  }
+
+  .app-shell {
+    grid-template-columns: minmax(168px, 1fr) auto minmax(168px, 1fr);
+    grid-template-rows: 48px minmax(0, 1fr) 48px;
+    padding-top: max(4px, var(--safe-top));
+    padding-bottom: max(4px, var(--safe-bottom));
+    padding-left: max(6px, var(--safe-left));
+    padding-right: max(6px, var(--safe-right));
+    column-gap: 4px;
+    background: var(--bg-chassis);
+  }
+
+  /* Dissolve layout-only wrappers so children land directly in the 3x3 Switch grid */
+  .shell-utils,
+  .gamepad-deck {
+    display: contents;
+  }
+
+  .brand-badge {
+    display: none;
+  }
+
+  .util-group-left {
+    grid-column: 1;
+    grid-row: 1;
+    justify-self: start;
+    align-self: center;
+    margin-left: 0;
+    gap: 6px;
+  }
+
+  .util-group-right {
+    grid-column: 3;
+    grid-row: 1;
+    justify-self: end;
+    align-self: center;
+    gap: 6px;
+  }
+
+  .screen-stage {
+    grid-column: 2;
+    grid-row: 1 / 4;
+    padding: 2px;
+    max-width: calc(100dvw - 360px - var(--safe-left) - var(--safe-right));
+    height: 100%;
+  }
+
+  .canvas-bezel {
+    height: auto;
+    max-height: 100%;
+    max-width: 100%;
+  }
+
+  #game-canvas {
+    width: min(
+      calc(100dvw - 368px - var(--safe-left) - var(--safe-right)),
+      calc((100dvh - 16px - var(--safe-top) - var(--safe-bottom)) * 256 / 240)
+    );
+    height: auto;
+    aspect-ratio: 256 / 240;
+    max-width: 100%;
+    max-height: calc(100dvh - 16px - var(--safe-top) - var(--safe-bottom));
+  }
+
+  .app-shell[data-aspect="crt"] .canvas-bezel {
+    height: auto;
+    max-height: 100%;
+    max-width: 100%;
+  }
+  .app-shell[data-aspect="crt"] #game-canvas {
+    width: min(
+      calc(100dvw - 368px - var(--safe-left) - var(--safe-right)),
+      calc((100dvh - 16px - var(--safe-top) - var(--safe-bottom)) * 4 / 3)
+    );
+    height: auto;
+    aspect-ratio: 4 / 3;
+    max-width: 100%;
+    max-height: calc(100dvh - 16px - var(--safe-top) - var(--safe-bottom));
+  }
+
+  .deck-left {
+    grid-column: 1;
+    grid-row: 2;
+    justify-content: center;
+    padding: 0;
+  }
+
+  .deck-right {
+    grid-column: 3;
+    grid-row: 2;
+    justify-content: center;
+    padding: 0;
+  }
+
+  .deck-meta-left {
+    grid-column: 1;
+    grid-row: 3;
+    justify-content: center;
+    gap: 6px;
+    transform: none;
+  }
+
+  .deck-meta-right {
+    grid-column: 3;
+    grid-row: 3;
+    justify-content: center;
+    transform: none;
+  }
+
+  .pill-btn {
+    min-width: 62px;
+    padding: 4px 6px;
+  }
+  .pill-btn-start {
+    min-width: 84px;
+  }
+}
+
+@media (orientation: landscape) and (max-height: 365px) {
+  :root {
+    --dpad-size: 124px;
+    --ab-btn-size: 56px;
+    --ab-cluster-w: 124px;
+    --ab-cluster-h: 86px;
+  }
+}
+
+/* ==========================================================================
+   Explicit Virtual Controller Hide Toggle (Mobile Bluetooth Pad / Desktop)
+   ========================================================================== */
+.app-shell[data-controls="hidden"] .deck-left,
+.app-shell[data-controls="hidden"] .deck-right,
+.app-shell[data-controls="hidden"] .deck-meta-left,
+.app-shell[data-controls="hidden"] .deck-meta-right {
+  display: none;
+}
+
+.app-shell[data-controls="hidden"] .gamepad-deck {
+  display: none;
+}
+
+/* Expand canvas cleanly in Portrait when controls are explicitly hidden */
+@media (orientation: portrait) {
+  .app-shell[data-controls="hidden"] {
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .app-shell[data-controls="hidden"] #game-canvas {
+    width: min(
+      calc(100dvw - 20px - var(--safe-left) - var(--safe-right)),
+      calc((100dvh - 76px - var(--safe-top) - var(--safe-bottom)) * 256 / 240)
+    );
+    height: auto;
+    aspect-ratio: 256 / 240;
+    max-height: calc(100dvh - 76px - var(--safe-top) - var(--safe-bottom));
+  }
+  .app-shell[data-controls="hidden"][data-aspect="crt"] #game-canvas {
+    width: min(
+      calc(100dvw - 20px - var(--safe-left) - var(--safe-right)),
+      calc((100dvh - 76px - var(--safe-top) - var(--safe-bottom)) * 4 / 3)
+    );
+    height: auto;
+    aspect-ratio: 4 / 3;
+    max-height: calc(100dvh - 76px - var(--safe-top) - var(--safe-bottom));
+  }
+}
+
+/* ==========================================================================
+   Desktop (@media (hover: hover) and (pointer: fine)) — Integer 2x/3x/4x Scaling
+   ========================================================================== */
+@media (hover: hover) and (pointer: fine) {
+  :root {
+    --dpad-size: 148px;
+    --ab-btn-size: 64px;
+    --ab-cluster-w: 144px;
+    --ab-cluster-h: 100px;
+    --desktop-pixel-w: 512px;
+    --desktop-crt-w: 640px;
+  }
+
+  /* Default desktop: virtual gamepad hidden until toggled via #btn-controls-toggle */
+  .app-shell[data-controls="auto"] .gamepad-deck,
+  .app-shell[data-controls="auto"] .deck-left,
+  .app-shell[data-controls="auto"] .deck-right,
+  .app-shell[data-controls="auto"] .deck-meta-left,
+  .app-shell[data-controls="auto"] .deck-meta-right {
+    display: none;
+  }
+
+  .app-shell {
+    --desktop-stage-w: calc(100dvw - 32px);
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 48px minmax(0, 1fr) 28px;
+    padding: 0;
+  }
+
+  .shell-utils {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    display: flex;
+    min-block-size: 48px;
+    padding: 2px 16px;
+  }
+
+  .brand-badge {
+    display: inline-flex;
+  }
+
+  .screen-stage {
+    grid-column: 1;
+    grid-row: 2;
+    padding: 2px 16px;
+    max-width: 100%;
+    height: 100%;
+  }
+
+  .canvas-bezel {
+    border: 0;
+    border-radius: 4px;
+    box-shadow: 0 0 0 2px var(--border-subtle);
+    height: auto;
+    max-width: 100%;
+    max-height: 100%;
+  }
+
+  /* Crisp integer 2x/3x/4x desktop scaling that shrinks proportionally without squishing */
+  #game-canvas {
+    width: min(
+      var(--desktop-pixel-w),
+      var(--desktop-stage-w),
+      calc((100dvh - 80px) * 256 / 240)
+    );
+    height: auto;
+    aspect-ratio: 256 / 240;
+    max-width: 100%;
+    max-height: calc(100dvh - 80px);
+  }
+
+  /* Desktop 4:3 CRT mode preserves exact 4:3 ratio and integer vertical lines when space allows */
+  .app-shell[data-aspect="crt"] #game-canvas {
+    width: min(
+      var(--desktop-crt-w),
+      var(--desktop-stage-w),
+      calc((100dvh - 80px) * 4 / 3)
+    );
+    height: auto;
+    aspect-ratio: 4 / 3;
+    max-width: 100%;
+    max-height: calc(100dvh - 80px);
+  }
+
+  .desktop-hints {
+    grid-column: 1 / -1;
+    grid-row: 3;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    padding: 0 16px;
+    background: var(--bg-chassis);
+    border-top: 1px solid var(--border-subtle);
+    color: var(--fg-muted);
+    font-size: 11px;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  .desktop-hints kbd {
+    padding: 1px 5px;
+    border: 1px solid var(--border-strong);
+    border-radius: 4px;
+    background: var(--bg-surface);
+    color: var(--fg-primary);
+    font-family: inherit;
+    font-size: 10px;
+  }
+
+  /* Desktop with Virtual Gamepad explicitly toggled ON: 3-column wing layout */
+  .app-shell[data-controls="shown"] {
+    --desktop-stage-w: calc(100dvw - 404px);
+    grid-template-columns: minmax(190px, 1fr) auto minmax(190px, 1fr);
+    grid-template-rows: 48px minmax(0, 1fr) 56px 28px;
+  }
+
+  .app-shell[data-controls="shown"] .gamepad-deck {
+    display: contents;
+  }
+
+  .app-shell[data-controls="shown"] .screen-stage {
+    grid-column: 2;
+    grid-row: 2 / 4;
+    padding: 2px 8px;
+    max-width: calc(100dvw - 388px);
+  }
+
+  .app-shell[data-controls="shown"] .deck-left {
+    grid-column: 1;
+    grid-row: 2;
+    justify-content: center;
+    padding: 0;
+  }
+
+  .app-shell[data-controls="shown"] .deck-right {
+    grid-column: 3;
+    grid-row: 2;
+    justify-content: center;
+    padding: 0;
+  }
+
+  .app-shell[data-controls="shown"] .deck-meta-left {
+    grid-column: 1;
+    grid-row: 3;
+    justify-content: center;
+    transform: none;
+  }
+
+  .app-shell[data-controls="shown"] .deck-meta-right {
+    grid-column: 3;
+    grid-row: 3;
+    justify-content: center;
+    transform: none;
+  }
+
+  .app-shell[data-controls="shown"] .desktop-hints {
+    grid-row: 4;
+  }
+}
+
+/* Crisp integer 3x on Desktop >=1280x800 (768x720 pixel / 960x720 CRT) — flat top-level query for Safari */
+@media (hover: hover) and (pointer: fine) and (min-width: 820px) and (min-height: 798px) {
+  :root {
+    --desktop-pixel-w: 768px;
+    --desktop-crt-w: 960px;
+  }
+}
+
+/* Crisp integer 4x on Desktop 1440p / 4K (1024x960 pixel / 1280x960 CRT) */
+@media (hover: hover) and (pointer: fine) and (min-width: 1120px) and (min-height: 1044px) {
+  :root {
+    --desktop-pixel-w: 1024px;
+    --desktop-crt-w: 1280px;
+  }
+}
