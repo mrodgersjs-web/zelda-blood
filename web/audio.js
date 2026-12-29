@@ -79,6 +79,8 @@ function writeStoredMute(muted) {
 export class ZeldaAudioEngine {
   #ctx = null;
   #masterGain = null;
+  #compressor = null;
+  #makeupGain = null;
   #analyser = null;
   #workletNode = null;
   #workletLoading = false;
@@ -553,12 +555,27 @@ export class ZeldaAudioEngine {
       gain.gain.setValueAtTime(this.#muted ? 0.0 : 1.0, ctx.currentTime);
       this.#masterGain = gain;
 
+      // Mastering chain: mute gain -> soft-knee compressor -> makeup gain -> analyser -> destination
+      const comp = ctx.createDynamicsCompressor();
+      comp.threshold.setValueAtTime(-12, ctx.currentTime);
+      comp.knee.setValueAtTime(16, ctx.currentTime);
+      comp.ratio.setValueAtTime(3, ctx.currentTime);
+      comp.attack.setValueAtTime(0.003, ctx.currentTime);
+      comp.release.setValueAtTime(0.2, ctx.currentTime);
+      this.#compressor = comp;
+
+      const makeup = ctx.createGain();
+      makeup.gain.setValueAtTime(1.38, ctx.currentTime);
+      this.#makeupGain = makeup;
+
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
       analyser.smoothingTimeConstant = 0.8;
       this.#analyser = analyser;
 
-      gain.connect(analyser);
+      gain.connect(comp);
+      comp.connect(makeup);
+      makeup.connect(analyser);
       analyser.connect(ctx.destination);
       if (typeof window !== 'undefined') {
         window.__zeldaAudioAnalyser = analyser;
@@ -694,7 +711,7 @@ export class ZeldaAudioEngine {
       const node = new AudioWorkletNode(ctx, 'zelda-pcm-processor', {
         numberOfInputs: 0,
         numberOfOutputs: 1,
-        outputChannelCount: [1],
+        outputChannelCount: [2],
         processorOptions: { sourceSampleRate: SOURCE_SAMPLE_RATE },
       });
       node.port.onmessage = (event) => {
@@ -1057,6 +1074,14 @@ export class ZeldaAudioEngine {
     if (this.#masterGain) {
       try { this.#masterGain.disconnect(); } catch {}
       this.#masterGain = null;
+    }
+    if (this.#compressor) {
+      try { this.#compressor.disconnect(); } catch {}
+      this.#compressor = null;
+    }
+    if (this.#makeupGain) {
+      try { this.#makeupGain.disconnect(); } catch {}
+      this.#makeupGain = null;
     }
     if (this.#analyser) {
       try { this.#analyser.disconnect(); } catch {}

@@ -650,6 +650,69 @@ priv fn ppu_draw_hud(mut fb: [u8], g: GameState, y_off: i32) {
 
 // --- Playfield Metatile Renderer (Overworld & Dungeon, Strictly Clipped y >= 64) ---
 
+priv fn ow_wall_metatile(biome: OverworldBiome, screen_id: u8, tx: u8, ty: u8) -> u64 {
+    let tpl = overworld_template(screen_id)
+    let h = ((screen_id.to_u16() * 13u16 + tx.to_u16() * 7u16 + ty.to_u16() * 3u16) & 255u16).to_u8()
+    match biome {
+        .Plains => {
+            if tpl == 2u8 {
+                if (h & 15u8) < 3u8 { MT_OW_TREE_DARK } else { MT_OW_TREE }
+            } else if tpl == 3u8 || tpl == 8u8 || tpl == 9u8 || tpl == 11u8 || tpl == 1u8 {
+                if ty == 0u8 || (h & 15u8) == 0u8 { MT_OW_ROCK } else { MT_OW_ROCK_B }
+            } else if tpl == 6u8 || tpl == 4u8 || tpl == 5u8 || tpl == 13u8 || tpl == 14u8 || tpl == 15u8 {
+                if (h & 7u8) < 3u8 { MT_OW_TREE } else if ty == 0u8 || (h & 15u8) == 0u8 { MT_OW_ROCK } else { MT_OW_ROCK_B }
+            } else {
+                if (h & 7u8) == 0u8 { MT_OW_TREE } else if ty == 0u8 || (h & 15u8) == 0u8 { MT_OW_ROCK } else { MT_OW_ROCK_B }
+            }
+        }
+        .Hills => {
+            if tpl == 2u8 || (h & 7u8) == 0u8 { MT_OW_TREE_DARK } else { MT_OW_HILL }
+        }
+        .Coast => {
+            if tpl == 2u8 || (h & 7u8) == 0u8 { MT_OW_TREE } else if ty == 0u8 || (h & 15u8) == 0u8 { MT_OW_ROCK } else { MT_OW_ROCK_B }
+        }
+        .Graveyard => MT_OW_GRAVE_WALL
+        .Desert => MT_OW_SANDSTONE
+        .DeathMountain => {
+            if tpl == 2u8 { MT_OW_TREE_DARK } else if (h & 3u8) == 0u8 { MT_OW_ROCK } else { MT_OW_VOLCANO }
+        }
+    }
+}
+
+priv fn ow_wall_colors(mt: u64, pal: PpuPaletteRam) -> (u8, u8, u8) {
+    if mt == MT_OW_TREE || mt == MT_OW_TREE_DARK || mt == MT_OW_BUSH || mt == MT_OW_HILL || mt == MT_OW_VOLCANO {
+        (pal.bg[0u64], pal.bg[1u64], pal.bg[2u64])
+    } else {
+        (pal.bg[3u64], pal.bg[4u64], pal.bg[5u64])
+    }
+}
+
+priv fn ow_floor_metatile(biome: OverworldBiome, screen_id: u8, exits: u8, tx: u8, ty: u8, is_desert: bool) -> u64 {
+    let interior = tx >= 1u8 && tx <= 14u8 && ty >= 1u8 && ty <= 9u8
+    let is_h = interior && ty == 5u8 && ((exits & 0x0Cu8) != 0u8 || screen_id == 119u8)
+    let is_v = interior && (tx == 7u8 || tx == 8u8) && ((exits & 0x03u8) != 0u8 || screen_id == 119u8)
+    if is_desert && !is_h && !is_v {
+        return MT_OW_DESERT
+    }
+    if is_h && is_v {
+        return MT_OW_PATH_CROSS
+    }
+    if is_h {
+        return MT_OW_PATH_H
+    }
+    if is_v {
+        return MT_OW_PATH_V
+    }
+    let h = ((screen_id.to_u16() * 11u16 + tx.to_u16() * 7u16 + ty.to_u16() * 13u16) & 3u16).to_u8()
+    if biome is .Desert {
+        MT_OW_DESERT
+    } else if h == 0u8 {
+        MT_OW_FLOOR_2
+    } else {
+        MT_OW_FLOOR
+    }
+}
+
 priv fn ppu_draw_metatile(
     mut fb: [u8],
     sx: i32,
@@ -659,6 +722,9 @@ priv fn ppu_draw_metatile(
     biome: OverworldBiome,
     pal: PpuPaletteRam,
     frame_count: u64,
+    screen_id: u8,
+    tx: u8,
+    ty: u8,
 ) {
     if sx + 16i32 <= 0i32 || sx >= 256i32 || sy + 16i32 <= 64i32 || sy >= 240i32 {
         return
@@ -679,17 +745,30 @@ priv fn ppu_draw_metatile(
     let bg3_3 = pal.bg[11u64]
 
     if dungeon_id != 0u8 {
+        // Per-dungeon tile-set motifs: L1 dead-tree bark, L3/L7/L9 sculpted/volcanic walls, etc.
+        let wall_mt: u64 = if dungeon_id == 1u8 || dungeon_id == 4u8 { MT_DG_WALL_B }
+            else if dungeon_id == 3u8 || dungeon_id == 6u8 { MT_DG_WALL_C }
+            else if dungeon_id == 7u8 || dungeon_id == 9u8 { MT_DG_WALL_D }
+            else { MT_DG_WALL }
+        let floor_mt: u64 = if dungeon_id == 2u8 || dungeon_id == 6u8 { MT_DG_FLOOR_PLAIN }
+            else if dungeon_id == 3u8 || dungeon_id == 7u8 { MT_DG_FLOOR_B }
+            else if dungeon_id == 4u8 || dungeon_id == 5u8 || dungeon_id == 8u8 || dungeon_id == 9u8 { MT_DG_FLOOR_C }
+            else { MT_DG_FLOOR }
+        let statue_mt: u64 = if dungeon_id == 2u8 || dungeon_id == 4u8 || dungeon_id == 6u8 || dungeon_id == 9u8 { MT_DG_STATUE_B } else { MT_DG_STATUE }
         match tk {
-            .Floor => ppu_blit_metatile_desc(mut fb, MT_DG_FLOOR, sx, sy, bd, bg0_1, bg0_2, bg0_3, 64i32, 240i32)
+            .Floor => ppu_blit_metatile_desc(mut fb, floor_mt, sx, sy, bd, bg0_1, bg0_2, bg0_3, 64i32, 240i32)
             // Edge Case #23 ZERO-TELL: Wall, BombableWall & DoorWalkThrough use EXACT SAME symmetric metatile!
             .Wall | .BombableWall | .DoorWalkThrough => {
-                ppu_blit_metatile_desc(mut fb, MT_DG_WALL, sx, sy, bd, bg1_1, bg1_2, bg1_3, 64i32, 240i32)
+                ppu_blit_metatile_desc(mut fb, wall_mt, sx, sy, bd, bg1_1, bg1_2, bg1_3, 64i32, 240i32)
             }
             .DoorOpen => ppu_blit_metatile_desc(mut fb, MT_DG_DOOR_OPEN, sx, sy, bd, bg1_1, bg1_2, bg1_3, 64i32, 240i32)
-            .DoorLocked => ppu_blit_metatile_desc(mut fb, MT_DG_DOOR_LOCKED, sx, sy, bd, bg3_1, bg3_2, bg3_3, 64i32, 240i32)
+            .DoorLocked => {
+                let lm = if (dungeon_id & 1u8) == 0u8 { MT_DG_DOOR_LOCKED } else { MT_DG_DOOR_BOSS }
+                ppu_blit_metatile_desc(mut fb, lm, sx, sy, bd, bg3_1, bg3_2, bg3_3, 64i32, 240i32)
+            }
             .DoorShutter => ppu_blit_metatile_desc(mut fb, MT_DG_DOOR_SHUTTER, sx, sy, bd, bg1_1, bg1_2, bg1_3, 64i32, 240i32)
             .PushBlock => ppu_blit_metatile_desc(mut fb, MT_DG_PUSHBLOCK, sx, sy, bd, bg0_1, bg1_2, bg1_3, 64i32, 240i32)
-            .Statue => ppu_blit_metatile_desc(mut fb, MT_DG_STATUE, sx, sy, bd, bg0_1, bg1_2, bg1_3, 64i32, 240i32)
+            .Statue => ppu_blit_metatile_desc(mut fb, statue_mt, sx, sy, bd, bg0_1, bg1_2, bg1_3, 64i32, 240i32)
             .Water => {
                 let wt = if ((frame_count >> 4u64) & 1u64) == 0u64 { MT_OW_WATER_0 } else { MT_OW_WATER_1 }
                 ppu_blit_metatile_desc(mut fb, wt, sx, sy, bg2_1, bg2_1, bg2_2, bg2_3, 64i32, 240i32)
@@ -697,23 +776,35 @@ priv fn ppu_draw_metatile(
             .Pit => ppu_blit_metatile_desc(mut fb, MT_DG_PIT, sx, sy, 0u8, 0u8, bg0_2, bg1_2, 64i32, 240i32)
             .Stairs => ppu_blit_metatile_desc(mut fb, MT_OW_STAIRS, sx, sy, 0u8, 0u8, bg1_2, bg1_3, 64i32, 240i32)
             .LadderTile => ppu_blit_metatile_desc(mut fb, MT_BASEMENT_LADDER, sx, sy, 0u8, 14u8, 7u8, 8u8, 64i32, 240i32)
-            _ => ppu_blit_metatile_desc(mut fb, MT_DG_WALL, sx, sy, bd, bg1_1, bg1_2, bg1_3, 64i32, 240i32)
+            _ => ppu_blit_metatile_desc(mut fb, wall_mt, sx, sy, bd, bg1_1, bg1_2, bg1_3, 64i32, 240i32)
         }
         return
     }
 
-    // Overworld metatiles (6 distinct Biomes)
+    let exits = overworld_exits(screen_id)
+    let is_edge_tile = tx == 0u8 || tx == 15u8 || ty == 0u8 || ty == 10u8
+    // Overworld metatiles (6 distinct Biomes, per-screen terrain composition)
     match tk {
-        .Floor => ppu_blit_metatile_desc(mut fb, MT_OW_FLOOR, sx, sy, bd, bg1_1, bg1_2, bg1_3, 64i32, 240i32)
-        .Desert => ppu_blit_metatile_desc(mut fb, MT_OW_DESERT, sx, sy, bd, bg1_1, bg1_2, bg1_3, 64i32, 240i32)
-        .Wall | .BombableWall | .DoorWalkThrough => {
-            if biome is .Plains | .Coast {
-                ppu_blit_metatile_desc(mut fb, MT_OW_TREE, sx, sy, bd, bg0_1, bg0_2, bg0_3, 64i32, 240i32)
-            } else if biome is .Graveyard {
-                ppu_blit_metatile_desc(mut fb, MT_OW_GRAVE_WALL, sx, sy, bd, bg1_1, bg1_2, bg1_3, 64i32, 240i32)
+        .Floor => {
+            let fm = if is_edge_tile { MT_OW_FLOOR_PLAIN } else { ow_floor_metatile(biome, screen_id, exits, tx, ty, false) }
+            if fm == MT_OW_PATH_H || fm == MT_OW_PATH_V || fm == MT_OW_PATH_CROSS {
+                ppu_blit_metatile_desc(mut fb, fm, sx, sy, bd, bg1_1, bg1_2, bg1_3, 64i32, 240i32)
             } else {
-                ppu_blit_metatile_desc(mut fb, MT_OW_ROCK, sx, sy, bd, bg1_1, bg1_2, bg1_3, 64i32, 240i32)
+                ppu_blit_metatile_desc(mut fb, fm, sx, sy, bd, bg0_1, bg0_2, bg0_3, 64i32, 240i32)
             }
+        }
+        .Desert => {
+            let fm = if is_edge_tile { MT_OW_FLOOR_PLAIN } else { ow_floor_metatile(biome, screen_id, exits, tx, ty, true) }
+            if fm == MT_OW_PATH_H || fm == MT_OW_PATH_V || fm == MT_OW_PATH_CROSS {
+                ppu_blit_metatile_desc(mut fb, fm, sx, sy, bd, bg1_1, bg1_2, bg1_3, 64i32, 240i32)
+            } else {
+                ppu_blit_metatile_desc(mut fb, MT_OW_DESERT, sx, sy, bd, bg1_1, bg1_2, bg1_3, 64i32, 240i32)
+            }
+        }
+        .Wall | .BombableWall | .DoorWalkThrough => {
+            let wm = ow_wall_metatile(biome, screen_id, tx, ty)
+            let (c1, c2, c3) = ow_wall_colors(wm, pal)
+            ppu_blit_metatile_desc(mut fb, wm, sx, sy, bd, c1, c2, c3, 64i32, 240i32)
         }
         .Water => {
             let wt = if ((frame_count >> 4u64) & 1u64) == 0u64 { MT_OW_WATER_0 } else { MT_OW_WATER_1 }
@@ -731,9 +822,13 @@ priv fn ppu_draw_metatile(
         }
         .PushBlock => ppu_blit_metatile_desc(mut fb, MT_OW_PUSHBLOCK, sx, sy, bd, bg1_1, bg1_2, bg1_3, 64i32, 240i32)
         .Stairs => ppu_blit_metatile_desc(mut fb, MT_OW_STAIRS, sx, sy, 0u8, bg3_1, bg3_2, bg3_3, 64i32, 240i32)
-        .CaveEntrance => ppu_blit_metatile_desc(mut fb, MT_OW_CAVE_ENTRANCE, sx, sy, 0u8, 0u8, bg1_2, bg1_3, 64i32, 240i32)
+        .CaveEntrance => {
+            let cm = MT_OW_CAVE_ENTRANCE
+            if biome is .DeathMountain { ppu_blit_metatile_desc(mut fb, cm, sx, sy, 0u8, 0u8, bg0_2, bg0_3, 64i32, 240i32) }
+            else { ppu_blit_metatile_desc(mut fb, cm, sx, sy, 0u8, 0u8, bg1_2, bg1_3, 64i32, 240i32) }
+        }
         .SlopeTopLeft | .SlopeTopRight | .SlopeBottomLeft | .SlopeBottomRight | .TopHalfSolid | .BottomHalfSolid => {
-            ppu_blit_metatile_desc(mut fb, MT_OW_FLOOR, sx, sy, bd, bg1_1, bg1_2, bg1_3, 64i32, 240i32)
+            ppu_blit_metatile_desc(mut fb, MT_OW_FLOOR, sx, sy, bd, bg0_1, bg0_2, bg0_3, 64i32, 240i32)
             let mask = tile_solidity_mask(tile_id)
             if (mask & SOLID_TL) != 0u8 {
                 ppu_blit_chr8(mut fb, CHR_BG_OW, OW_TILE_QUAD_ROCK, sx, sy, bd, bg1_1, bg1_2, bg1_3, false, false, false, 64i32, 240i32)
@@ -748,7 +843,7 @@ priv fn ppu_draw_metatile(
                 ppu_blit_chr8(mut fb, CHR_BG_OW, OW_TILE_QUAD_ROCK, sx + 8i32, sy + 8i32, bd, bg1_1, bg1_2, bg1_3, true, true, false, 64i32, 240i32)
             }
         }
-        _ => ppu_blit_metatile_desc(mut fb, MT_OW_FLOOR, sx, sy, bd, bg1_1, bg1_2, bg1_3, 64i32, 240i32)
+        _ => ppu_blit_metatile_desc(mut fb, MT_OW_FLOOR, sx, sy, bd, bg0_1, bg0_2, bg0_3, 64i32, 240i32)
     }
 }
 
@@ -761,6 +856,7 @@ priv fn ppu_draw_tiles_shifted(
     biome: OverworldBiome,
     pal: PpuPaletteRam,
     frame_count: u64,
+    screen_id: u8,
 ) {
     if tiles.len() < ROOM_TILE_COUNT {
         return
@@ -775,7 +871,7 @@ priv fn ppu_draw_tiles_shifted(
             if sx + 16i32 <= 0i32 || sx >= 256i32 {
                 continue
             }
-            ppu_draw_metatile(mut fb, sx, sy, tiles[ty * 16u64 + tx], dungeon_id, biome, pal, frame_count)
+            ppu_draw_metatile(mut fb, sx, sy, tiles[ty * 16u64 + tx], dungeon_id, biome, pal, frame_count, screen_id, tx.to_u8(), ty.to_u8())
         }
     }
 }
@@ -1020,7 +1116,11 @@ priv fn ppu_draw_enemy_sprite(mut fb: [u8], e: EnemySlot, pal: PpuPaletteRam, fr
                 } else if flash { hf[0u64] } else { pal.sp[11u64] }
                 let c2 = if e.state == ENEMY_STATE_STUNNED { hf[0u64] } else if flash { hf[1u64] } else { pal.sp[4u64] }
                 let c3 = if flash { hf[2u64] } else { pal.sp[9u64] }
-                ppu_blit_boss_grid(mut fb, BOSS_GRID_DODONGO, 3i32, 2i32, ex, ey, c1, c2, c3, e.dir is .Right, 64i32, 240i32)
+                if e.state == ENEMY_STATE_STUNNED {
+                    ppu_blit_boss_grid(mut fb, BOSS_GRID_DODONGO_OPEN, 3i32, 2i32, ex, ey, c1, c2, c3, e.dir is .Right, 64i32, 240i32)
+                } else {
+                    ppu_blit_boss_grid(mut fb, BOSS_GRID_DODONGO, 3i32, 2i32, ex, ey, c1, c2, c3, e.dir is .Right, 64i32, 240i32)
+                }
             }
             .Manhandla => {
                 let did = if e.sub_id == 0u8 { BOSS_MANHANDLA_CORE } else { BOSS_MANHANDLA_MOUTH }
@@ -1497,7 +1597,7 @@ priv fn ppu_render_subscreen(mut fb: [u8], g: GameState) {
         if g.room.is_dark && !g.room.is_lit {
             ppu_fill_rect(mut fb, 0i32, 64i32, 256i32, 176i32, 0u8)
         } else {
-            ppu_draw_tiles_shifted(mut fb, g.room_tiles.view_of(), 0i32, 0i32, g.room.dungeon_id, g.overworld.biome, pal, g.frame_count)
+            ppu_draw_tiles_shifted(mut fb, g.room_tiles.view_of(), 0i32, 0i32, g.room.dungeon_id, g.overworld.biome, pal, g.frame_count, g.room.screen_id)
             ppu_draw_overworld_overlays(mut fb, g)
             ppu_draw_dungeon_overlays(mut fb, g, pal)
             ppu_draw_combat_overlays(mut fb, g, pal)
@@ -1622,6 +1722,19 @@ priv fn ppu_render_title(mut fb: [u8], g: GameState) {
     ppu_fill_rect(mut fb, 0i32, 44i32, 256i32, 44i32, sky_mid)
     ppu_fill_rect(mut fb, 0i32, 88i32, 256i32, 48i32, sky_low)
 
+    // Distant sculpted mountain peaks rising behind the waterfall chasm (clean-room triangle ridge)
+    for pk_i in 0u64..5u64 {
+        let cx = if pk_i < 3u64 { 44i32 + pk_i.to_i32() * 34i32 } else { 170i32 + (pk_i - 3u64).to_i32() * 30i32 }
+        let apex_y = if pk_i < 3u64 { 96i32 + (pk_i.to_i32() % 2) * 10i32 } else { 100i32 + ((pk_i - 3u64).to_i32() % 2) * 8i32 }
+        let half_w = if pk_i < 3u64 { 26i32 } else { 22i32 }
+        let ry = apex_y
+        while ry < 138i32 {
+            let w = (ry - apex_y) * half_w / 38i32
+            ppu_fill_rect(mut fb, cx - w, ry, w * 2i32 + 1i32, 1i32, pal.bg[1u64])
+            ppu_fill_rect(mut fb, cx - w, ry, w + 1i32, 1i32, pal.bg[2u64])
+            ry += 1i32
+        }
+    }
     // Layered clean-room cliff walls framing the waterfall chasm
     ppu_fill_rect(mut fb, 0i32, 132i32, 256i32, 108i32, pal.bg[0u64])
     for tx in 0i32..16i32 {
@@ -1684,8 +1797,8 @@ priv fn ppu_render_title(mut fb: [u8], g: GameState) {
         ppu_fill_rect(mut fb, 54i32, 181i32, 148i32, 13i32, 0u8)
         ppu_draw_text_clip(mut fb, 60i32, 184i32, b"PUSH START BUTTON", 17u64, 8i32, pal.bg[5u64], false, 0i32, 240i32)
     }
-    ppu_fill_rect(mut fb, 54i32, 203i32, 148i32, 12i32, 0u8)
-    ppu_draw_text_clip(mut fb, 62i32, 206i32, b"CLEAN-ROOM BLOOD 86", 19u64, 7i32, pal.bg[11u64], false, 0i32, 240i32)
+    // Clean-room edition tag sits in the top-right sky corner (clear of PUSH START + HTML audio hint)
+    ppu_draw_text_clip(mut fb, 170i32, 4i32, b"CLEAN-ROOM", 10u64, 7i32, pal.bg[5u64], true, 0i32, 240i32)
 }
 
 priv fn ppu_render_attract(mut fb: [u8], g: GameState, is_treasures: bool) {
@@ -1937,7 +2050,7 @@ pub fn ppu_render_frame(g: GameState, mut out_rgba: [u8]) -> u32 {
                     // Dark unlit room: HUD remains fully lit while interior is pitch black
                     ppu_fill_rect(mut out_rgba, 0i32, 64i32, 256i32, 176i32, 0u8)
                 } else {
-                    ppu_draw_tiles_shifted(mut out_rgba, g.room_tiles.view_of(), 0i32, 0i32, g.room.dungeon_id, g.overworld.biome, pal, g.frame_count)
+                    ppu_draw_tiles_shifted(mut out_rgba, g.room_tiles.view_of(), 0i32, 0i32, g.room.dungeon_id, g.overworld.biome, pal, g.frame_count, g.room.screen_id)
                     ppu_draw_overworld_overlays(mut out_rgba, g)
                     ppu_draw_dungeon_overlays(mut out_rgba, g, pal)
                     ppu_draw_combat_overlays(mut out_rgba, g, pal)
@@ -1975,12 +2088,12 @@ pub fn ppu_render_frame(g: GameState, mut out_rgba: [u8]) -> u32 {
             if prev_dark {
                 ppu_fill_rect_clip(mut out_rgba, prev_ox, 64i32 + prev_oy, 256i32, 176i32, 0u8, 64i32, 240i32)
             } else {
-                ppu_draw_tiles_shifted(mut out_rgba, g.prev_room_tiles.view_of(), prev_ox, prev_oy, g.room.dungeon_id, g.overworld.prev_biome, scroll_pal, g.frame_count)
+                ppu_draw_tiles_shifted(mut out_rgba, g.prev_room_tiles.view_of(), prev_ox, prev_oy, g.room.dungeon_id, g.overworld.prev_biome, scroll_pal, g.frame_count, g.scroll.from_screen)
             }
             if cur_dark {
                 ppu_fill_rect_clip(mut out_rgba, cur_ox, 64i32 + cur_oy, 256i32, 176i32, 0u8, 64i32, 240i32)
             } else {
-                ppu_draw_tiles_shifted(mut out_rgba, g.room_tiles.view_of(), cur_ox, cur_oy, g.room.dungeon_id, g.overworld.biome, scroll_pal, g.frame_count)
+                ppu_draw_tiles_shifted(mut out_rgba, g.room_tiles.view_of(), cur_ox, cur_oy, g.room.dungeon_id, g.overworld.biome, scroll_pal, g.frame_count, g.scroll.to_screen)
             }
             ppu_draw_link(mut out_rgba, g)
         }
@@ -1996,7 +2109,7 @@ pub fn ppu_render_frame(g: GameState, mut out_rgba: [u8]) -> u32 {
                 if g.room.is_dark && !g.room.is_lit {
                     ppu_fill_rect(mut out_rgba, 0i32, 64i32, 256i32, 176i32, 0u8)
                 } else {
-                    ppu_draw_tiles_shifted(mut out_rgba, g.room_tiles.view_of(), 0i32, 0i32, g.room.dungeon_id, g.overworld.biome, pal, g.frame_count)
+                    ppu_draw_tiles_shifted(mut out_rgba, g.room_tiles.view_of(), 0i32, 0i32, g.room.dungeon_id, g.overworld.biome, pal, g.frame_count, g.room.screen_id)
                 }
                 ppu_draw_link(mut out_rgba, g)
             } else if g.flow.death_timer < DEATH_DIM_END {

@@ -607,7 +607,7 @@ pub const APU_SFX_CH_NOISE: u8 = 0x08u8
 pub const APU_HP_ALPHA: f32 = 0.98835620f32 // 1st-order 90 Hz HP @ 48 kHz
 pub const APU_LP_B0: f32 = 0.56582625f32 // 1st-order 14 kHz Bilinear LP b0 @ 48 kHz
 pub const APU_LP_A1: f32 = 0.13165250f32 // 1st-order 14 kHz Bilinear LP a1 @ 48 kHz
-pub const APU_MASTER_GAIN: f32 = 1.15f32
+pub const APU_MASTER_GAIN: f32 = 2.35f32
 pub const APU_OUTPUT_CLAMP: f32 = 0.95f32
 
 pub const APU_RECORDER_MELODY_FRAMES: u16 = 54u16 // 6 notes x 9 frames

@@ -141,6 +141,11 @@ pub fn overworld_exits(screen_id: u8) -> u8 {
     OW_EXITS[sid]
 }
 
+pub fn overworld_template(screen_id: u8) -> u8 {
+    let sid = (screen_id & 127u8).to_u64()
+    OW_TEMPLATE[sid]
+}
+
 pub fn overworld_special(screen_id: u8) -> u8 {
     let sid = (screen_id & 127u8).to_u64()
     OW_SPECIAL[sid]

@@ -323,7 +323,7 @@ pub fn apu_filter_sample(mut m: ApuMixerState, raw: f32) -> f32 {
     m.lp_prev_x = hp_y
     m.lp_prev_y = lp_y
 
-    // 3. Master Gain + Bit-Safe Non-Finite Reset & [-0.95, 0.95] Clamp
+    // 3. Master Gain + Warm Soft-Knee Limiter + Bit-Safe Non-Finite Reset & [-0.95, 0.95] Clamp
     let scaled = lp_y * APU_MASTER_GAIN
     if !std.f32.is_finite(scaled) {
         m.hp_prev_x = 0.0f32
@@ -332,5 +332,13 @@ pub fn apu_filter_sample(mut m: ApuMixerState, raw: f32) -> f32 {
         m.lp_prev_y = 0.0f32
         return 0.0f32
     }
-    std.f32.clamp(scaled, -APU_OUTPUT_CLAMP, APU_OUTPUT_CLAMP)
+    // Soft-knee limiter: linear below 0.62, asymptotic saturation to 0.93 above, then hard safety clamp.
+    let lim = if scaled > 0.62f32 {
+        0.62f32 + 0.31f32 * ((scaled - 0.62f32) / (0.31f32 + (scaled - 0.62f32)))
+    } else if scaled < -0.62f32 {
+        -0.62f32 - 0.31f32 * ((-scaled - 0.62f32) / (0.31f32 + (-scaled - 0.62f32)))
+    } else {
+        scaled
+    }
+    std.f32.clamp(lim, -APU_OUTPUT_CLAMP, APU_OUTPUT_CLAMP)
 }

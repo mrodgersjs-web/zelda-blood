@@ -61,6 +61,16 @@
           data-aspect-mode="pixel">
           <span class="util-code" aria-hidden="true">8:7</span>
         </button>
+
+        <button
+          id="btn-crt"
+          class="util-btn"
+          type="button"
+          aria-pressed="false"
+          aria-label="Toggle optional CRT scanline shader"
+          data-crt-mode="off">
+          <span class="util-code" aria-hidden="true">CRT</span>
+        </button>
       </div>
 
       <div class="util-group util-group-right" role="toolbar" aria-label="Save data and controller controls">
@@ -111,6 +121,9 @@
           tabindex="0"
           role="application"
           aria-label="The Legend of Zelda game screen. Arrow keys or WASD to move, X or Space for A, Z for B, Enter or P for Start, Shift for Select, F2 for Quick-Save."></canvas>
+
+        <!-- Optional WebGL2 CRT scanline / phosphor post-processor (hidden by default) -->
+        <canvas id="crt-canvas" class="crt-overlay" width="512" height="480" aria-hidden="true" style="display:none"></canvas>
 
         <!-- Boot loading overlay (solid dark panel, hidden immediately after Frame 0 paints) -->
         <div id="loading-overlay" class="loading-overlay" aria-live="polite">

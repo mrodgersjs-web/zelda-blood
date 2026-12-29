@@ -59,6 +59,8 @@ const els = {
   btnSaveExport: $('btn-save-export'),
   inputSaveImport: $('input-save-import'),
   btnControlsToggle: $('btn-controls-toggle'),
+  btnCrt: $('btn-crt'),
+  crtCanvas: $('crt-canvas'),
 };
 
 const eventRing = [];
@@ -453,6 +455,131 @@ if (els.btnErrorRetry) {
   });
 }
 
+
+// --- Optional WebGL2 CRT scanline / phosphor post-processor (default OFF) ---
+const CRT_STORAGE_KEY = 'zelda_blood_crt_v1';
+let crtEnabled = false;
+let crtGl = null;
+let crtProgram = null;
+let crtTex = null;
+let crtLocRes = null;
+let crtFailed = false;
+
+const CRT_VS = `#version 300 es
+in vec2 aPos;
+out vec2 vUv;
+void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }`;
+
+const CRT_FS = `#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+uniform vec2 uRes;
+out vec4 outColor;
+vec3 texelAt(vec2 t) { return texture(uTex, (t + 0.5) / vec2(256.0, 240.0)).rgb; }
+void main() {
+  vec2 p = gl_FragCoord.xy / uRes;
+  vec2 c = p * 2.0 - 1.0;
+  c *= 1.0 + 0.045 * dot(c, c);
+  vec2 uv = c * 0.5 + 0.5;
+  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { outColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
+  vec2 texel = floor(uv * vec2(256.0, 240.0));
+  texel = min(texel, vec2(255.0, 239.0));
+  vec3 col = texelAt(texel);
+  vec3 glow = (texelAt(texel + vec2(1.0, 0.0)) + texelAt(texel - vec2(1.0, 0.0)) + texelAt(texel + vec2(0.0, 1.0)) + texelAt(texel - vec2(0.0, 1.0))) * 0.25;
+  // scanlines locked to the 240 NES scanlines
+  float scan = 0.68 + 0.32 * abs(sin(uv.y * 240.0 * 3.14159265));
+  col = (col * 0.9 + glow * 0.24) * scan;
+  // phosphor tint + vignette
+  col *= vec3(1.02, 1.0, 0.96);
+  col *= 1.0 - 0.2 * dot(c, c);
+  outColor = vec4(col, 1.0);
+}`;
+
+function initCrtRenderer() {
+  if (crtGl || crtFailed) return;
+  const cv = els.crtCanvas;
+  if (!cv) { crtFailed = true; return; }
+  try {
+    const gl = cv.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: false });
+    if (!gl) { crtFailed = true; return; }
+    const compile = (type, src) => {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh) || 'shader');
+      return sh;
+    };
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compile(gl.VERTEX_SHADER, CRT_VS));
+    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, CRT_FS));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) || 'link');
+    gl.useProgram(prog);
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(prog, 'aPos');
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    crtGl = gl;
+    crtProgram = prog;
+    crtTex = tex;
+    crtLocRes = gl.getUniformLocation(prog, 'uRes');
+    gl.uniform1i(gl.getUniformLocation(prog, 'uTex'), 0);
+  } catch {
+    crtFailed = true;
+    crtGl = null;
+  }
+}
+
+function renderCrtFrame() {
+  if (!crtEnabled || crtFailed || !els.canvas) return;
+  initCrtRenderer();
+  if (!crtGl || !crtTex) return;
+  const gl = crtGl;
+  try {
+    gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+    gl.bindTexture(gl.TEXTURE_2D, crtTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, els.canvas);
+    gl.useProgram(crtProgram);
+    gl.uniform2f(crtLocRes, gl.drawingBufferWidth, gl.drawingBufferHeight);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  } catch {
+    crtFailed = true;
+  }
+}
+
+function applyCrtMode(on, persist = false) {
+  crtEnabled = Boolean(on);
+  if (els.crtCanvas) els.crtCanvas.style.display = crtEnabled ? 'block' : 'none';
+  if (els.btnCrt) {
+    els.btnCrt.dataset.crtMode = crtEnabled ? 'on' : 'off';
+    els.btnCrt.setAttribute('aria-pressed', crtEnabled ? 'true' : 'false');
+    els.btnCrt.setAttribute('aria-label', crtEnabled ? 'Disable CRT scanline shader' : 'Enable CRT scanline shader');
+  }
+  if (persist) {
+    safeLocalSet(CRT_STORAGE_KEY, crtEnabled ? '1' : '0');
+  }
+  if (crtEnabled) renderCrtFrame();
+}
+
+applyCrtMode(safeLocalGet(CRT_STORAGE_KEY) === '1', false);
+
+if (els.btnCrt) {
+  els.btnCrt.addEventListener('click', (e) => {
+    applyCrtMode(!crtEnabled, true);
+    blurIfPointerClick(e, els.btnCrt);
+  });
+}
+
 // Fixed 60 Hz ProMotion-safe game loop
 function pauseLoop() {
   running = false;
@@ -534,6 +661,7 @@ function tick(ts) {
       rafId = 0;
       return;
     }
+    renderCrtFrame();
     if (quickSaveTriggered) {
       persistence.flush(engine, { force: true, notify: true });
     } else if ((stepFlags & STEP_FLAG_SAVE_DIRTY) !== 0 || engine.isSaveDirty()) {
@@ -726,6 +854,7 @@ async function boot() {
     if (rendered !== FRAMEBUFFER_BYTES) {
       throw new Error('Initial frame render failed.');
     }
+    renderCrtFrame();
 
     // Reach 100% ONLY after WASM init, SRAM restore, and Frame 0 paint all succeed
     setBootProgress(100, 'Ready');
