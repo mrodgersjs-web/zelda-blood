@@ -534,12 +534,37 @@ priv fn ppu_draw_hud(mut fb: [u8], g: GameState, y_off: i32) {
         return
     }
 
-    // Left: Overworld 16x8 gray minimap (ZERO frame_count blinking!) OR Dungeon 8x8 minimap
+    // Left: Crisp NES-style minimap panel (ZERO frame_count blinking!) — biome-colored 16x8 overworld grid
+    // or dungeon room grid, framed in RoyalBlue with white current-cell cursor.
+    let map_frame = 12u8
+    ppu_fill_rect_clip(mut fb, 15i32, y_off + 19i32, 66i32, 1i32, map_frame, y_off, hud_clip1)
+    ppu_fill_rect_clip(mut fb, 15i32, y_off + 52i32, 66i32, 1i32, map_frame, y_off, hud_clip1)
+    ppu_fill_rect_clip(mut fb, 15i32, y_off + 19i32, 1i32, 34i32, map_frame, y_off, hud_clip1)
+    ppu_fill_rect_clip(mut fb, 80i32, y_off + 19i32, 1i32, 34i32, map_frame, y_off, hud_clip1)
+
     if g.room.dungeon_id == 0u8 {
-        ppu_fill_rect_clip(mut fb, 16i32, y_off + 20i32, 64i32, 32i32, 2u8, y_off, hud_clip1)
-        let dot_x = 16i32 + (g.room.screen_id & 15u8).to_i32() * 4i32
-        let dot_y = y_off + 20i32 + ((g.room.screen_id >> 4u8) & 7u8).to_i32() * 4i32
-        ppu_fill_rect_clip(mut fb, dot_x, dot_y, 4i32, 4i32, 6u8, y_off, hud_clip1)
+        ppu_fill_rect_clip(mut fb, 16i32, y_off + 20i32, 64i32, 32i32, 0u8, y_off, hud_clip1)
+        for cy in 0u8..8u8 {
+            for cx in 0u8..16u8 {
+                let sid = (cy << 4u8) | cx
+                let cell_col: u8 = match overworld_biome(sid) {
+                    .Plains => 5u8
+                    .Hills => 6u8
+                    .Coast => 10u8
+                    .Graveyard => 2u8
+                    .Desert => 15u8
+                    .DeathMountain => 9u8
+                }
+                let mx = 16i32 + cx.to_i32() * 4i32
+                let my = y_off + 20i32 + cy.to_i32() * 4i32
+                ppu_fill_rect_clip(mut fb, mx, my, 3i32, 3i32, cell_col, y_off, hud_clip1)
+                if sid == (g.room.screen_id & 127u8) {
+                    // White cursor frame around current screen cell + inner biome color
+                    ppu_fill_rect_clip(mut fb, mx, my, 4i32, 4i32, 1u8, y_off, hud_clip1)
+                    ppu_fill_rect_clip(mut fb, mx + 1i32, my + 1i32, 2i32, 2i32, cell_col, y_off, hud_clip1)
+                }
+            }
+        }
     } else {
         ppu_draw_text_clip(mut fb, 16i32, y_off + 10i32, b"LEVEL-", 6u64, 7i32, 1u8, false, y_off, hud_clip1)
         ppu_draw_glyph8(mut fb, 58i32, y_off + 10i32, 48u8 + (g.room.dungeon_id & 15u8), 1u8, false, y_off, hud_clip1)
@@ -651,6 +676,9 @@ priv fn ppu_draw_hud(mut fb: [u8], g: GameState, y_off: i32) {
 // --- Playfield Metatile Renderer (Overworld & Dungeon, Strictly Clipped y >= 64) ---
 
 priv fn ow_wall_metatile(biome: OverworldBiome, screen_id: u8, tx: u8, ty: u8) -> u64 {
+    if screen_id == 55u8 { return MT_OW_DEADTREE }       // H-4: hollow dead-tree host for Level 1
+    if screen_id == 5u8 { return MT_OW_SKULLROCK }       // F-1: skull-rock host for Level 9
+    if (overworld_special(screen_id) & 0x04u8) != 0u8 { return MT_OW_TREE_DARK } // Lost Woods canopy
     let tpl = overworld_template(screen_id)
     let h = ((screen_id.to_u16() * 13u16 + tx.to_u16() * 7u16 + ty.to_u16() * 3u16) & 255u16).to_u8()
     match biome {
@@ -828,9 +856,15 @@ priv fn ppu_draw_metatile(
         .PushBlock => ppu_blit_metatile_desc(mut fb, MT_OW_PUSHBLOCK, sx, sy, bd, bg1_1, bg1_2, bg1_3, 64i32, 240i32)
         .Stairs => ppu_blit_metatile_desc(mut fb, MT_OW_STAIRS, sx, sy, 0u8, bg3_1, bg3_2, bg3_3, 64i32, 240i32)
         .CaveEntrance => {
-            let cm = MT_OW_CAVE_ENTRANCE
-            if biome is .DeathMountain { ppu_blit_metatile_desc(mut fb, cm, sx, sy, 0u8, 0u8, bg0_2, bg0_3, 64i32, 240i32) }
-            else { ppu_blit_metatile_desc(mut fb, cm, sx, sy, 0u8, 0u8, bg1_2, bg1_3, 64i32, 240i32) }
+            if screen_id == 55u8 {
+                ppu_blit_metatile_desc(mut fb, MT_OW_CAVE_TREE, sx, sy, 0u8, 0u8, bg1_2, bg1_3, 64i32, 240i32)
+            } else if screen_id == 5u8 {
+                ppu_blit_metatile_desc(mut fb, MT_OW_CAVE_SKULL, sx, sy, 0u8, 0u8, bg3_2, bg3_3, 64i32, 240i32)
+            } else if biome is .DeathMountain {
+                ppu_blit_metatile_desc(mut fb, MT_OW_CAVE_ENTRANCE, sx, sy, 0u8, 0u8, bg0_2, bg0_3, 64i32, 240i32)
+            } else {
+                ppu_blit_metatile_desc(mut fb, MT_OW_CAVE_ENTRANCE, sx, sy, 0u8, 0u8, bg1_2, bg1_3, 64i32, 240i32)
+            }
         }
         .SlopeTopLeft | .SlopeTopRight | .SlopeBottomLeft | .SlopeBottomRight | .TopHalfSolid | .BottomHalfSolid => {
             ppu_blit_metatile_desc(mut fb, MT_OW_FLOOR, sx, sy, bd, bg0_1, bg0_2, bg0_3, 64i32, 240i32)
@@ -1726,6 +1760,15 @@ priv fn ppu_render_title(mut fb: [u8], g: GameState) {
     ppu_fill_rect(mut fb, 0i32, 0i32, 256i32, 44i32, sky_top)
     ppu_fill_rect(mut fb, 0i32, 44i32, 256i32, 44i32, sky_mid)
     ppu_fill_rect(mut fb, 0i32, 88i32, 256i32, 48i32, sky_low)
+    // Soft layered dusk clouds flanking the Triforce
+    let cloud_a = if fading { pal.bg[0u64] } else { pal.bg[5u64] }
+    let cloud_b = if fading { pal.bg[1u64] } else { pal.bg[4u64] }
+    ppu_fill_rect(mut fb, 6i32, 16i32, 44i32, 7i32, cloud_a)
+    ppu_fill_rect(mut fb, 12i32, 11i32, 26i32, 7i32, cloud_a)
+    ppu_fill_rect(mut fb, 6i32, 23i32, 44i32, 3i32, cloud_b)
+    ppu_fill_rect(mut fb, 200i32, 20i32, 46i32, 7i32, cloud_a)
+    ppu_fill_rect(mut fb, 210i32, 15i32, 24i32, 7i32, cloud_a)
+    ppu_fill_rect(mut fb, 200i32, 27i32, 46i32, 3i32, cloud_b)
 
     // Distant sculpted mountain peaks rising behind the waterfall chasm (clean-room triangle ridge)
     for pk_i in 0u64..5u64 {
@@ -1788,10 +1831,13 @@ priv fn ppu_render_title(mut fb: [u8], g: GameState) {
     }
     ppu_blit_chr8(mut fb, CHR_HUD_UI, HUD_TILE_SPARKLE, 124i32, 10i32, 0u8, pal.bg[10u64], pal.bg[11u64], pal.bg[5u64], false, false, true, 0i32, 240i32)
 
-    // Ornate Crimson Title Plaque + Clean-Room Sword Crests (high-contrast dark-brown hilts!)
+    // Ornate Crimson Title Plaque + outer gold rim + Clean-Room Sword Crests (high-contrast dark-brown hilts!)
+    ppu_draw_rounded_frame(mut fb, 32i32, 42i32, 24i32, 8i32, pal.bg[11u64], pal.bg[8u64], 0i32, 240i32)
     ppu_fill_rect(mut fb, 36i32, 46i32, 184i32, 54i32, pal.bg[6u64])
     ppu_fill_rect(mut fb, 40i32, 50i32, 176i32, 46i32, pal.bg[7u64])
     ppu_draw_rounded_frame(mut fb, 36i32, 46i32, 23i32, 7i32, pal.bg[8u64], pal.bg[11u64], 0i32, 240i32)
+    ppu_blit_chr8(mut fb, CHR_HUD_UI, HUD_TILE_SPARKLE, 34i32, 43i32, 0u8, pal.bg[11u64], pal.bg[5u64], pal.bg[0u64], false, false, true, 0i32, 240i32)
+    ppu_blit_chr8(mut fb, CHR_HUD_UI, HUD_TILE_SPARKLE, 220i32, 43i32, 0u8, pal.bg[11u64], pal.bg[5u64], pal.bg[0u64], false, false, true, 0i32, 240i32)
     ppu_blit_desc16(mut fb, CHR_ITEMS, ITEM_SPRITE_DEFS, IT_SWORD, 46i32, 65i32, 0u8, pal.bg[8u64], pal.bg[5u64], pal.bg[0u64], false, false, true, 0i32, 240i32)
     ppu_blit_desc16(mut fb, CHR_ITEMS, ITEM_SPRITE_DEFS, IT_SWORD, 194i32, 65i32, 0u8, pal.bg[8u64], pal.bg[5u64], pal.bg[0u64], false, false, true, 0i32, 240i32)
     ppu_draw_text_clip(mut fb, 76i32, 58i32, b"THE LEGEND OF", 13u64, 8i32, pal.bg[5u64], true, 0i32, 240i32)

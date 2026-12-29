@@ -756,11 +756,16 @@ window.addEventListener('unhandledrejection', (event) => {
 
 function registerServiceWorkerOnce() {
   if (swRegistered) return;
-  if ('serviceWorker' in navigator && window.isSecureContext) {
+  try {
+    if (!window.isSecureContext) return;
+    const sw = navigator.serviceWorker;
+    if (!sw || typeof sw.register !== 'function') return;
     swRegistered = true;
-    navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {
+    sw.register('./sw.js', { scope: './' }).catch(() => {
       // Non-fatal; offline cache unavailable in restricted contexts
     });
+  } catch {
+    // Non-fatal: Service Worker API blocked in a sandboxed iframe (e.g., OpenGame play wrapper)
   }
 }
 

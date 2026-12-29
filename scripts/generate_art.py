@@ -80,6 +80,7 @@ def main():
         12: "gravestone", 13: "pushblock", 14: "stairs", 15: "cave",
         28: "floor2", 29: "path_h", 30: "path_v", 31: "path_cross", 32: "rock_b",
         33: "hill", 34: "volcano", 35: "sandstone", 36: "tree_dark", 48: "floor_plain",
+        49: "deadtree", 50: "skullrock", 51: "cave_tree", 52: "cave_skull",
     }
     ow_bank = []
     ow_entries = {}
@@ -112,7 +113,7 @@ def main():
 
     # ---- Global METATILE_DEFS (contiguous 0..47) ----
     mt_defs = []
-    for mt in range(49):
+    for mt in range(53):
         if mt in ow_entries:
             mt_defs += ow_entries[mt]
         elif mt in dg_entries:
@@ -231,12 +232,13 @@ def main():
         ("MT_OW_FLOOR_2", 28), ("MT_OW_PATH_H", 29), ("MT_OW_PATH_V", 30), ("MT_OW_PATH_CROSS", 31),
         ("MT_OW_ROCK_B", 32), ("MT_OW_HILL", 33), ("MT_OW_VOLCANO", 34), ("MT_OW_SANDSTONE", 35),
         ("MT_OW_TREE_DARK", 36),
-        ("MT_OW_FLOOR_PLAIN", 48), ("MT_DG_WALL_B", 40), ("MT_DG_WALL_C", 41), ("MT_DG_WALL_D", 42), ("MT_DG_FLOOR_PLAIN", 43),
+        ("MT_OW_FLOOR_PLAIN", 48), ("MT_OW_DEADTREE", 49), ("MT_OW_SKULLROCK", 50), ("MT_OW_CAVE_TREE", 51), ("MT_OW_CAVE_SKULL", 52), ("MT_DG_WALL_B", 40), ("MT_DG_WALL_C", 41), ("MT_DG_WALL_D", 42), ("MT_DG_FLOOR_PLAIN", 43),
         ("MT_DG_FLOOR_B", 44), ("MT_DG_FLOOR_C", 45), ("MT_DG_STATUE_B", 46), ("MT_DG_DOOR_BOSS", 47),
     ]
     const_block = "\n".join("pub const %s: u64 = %du64" % (n, v) for n, v in new_mt_consts) + "\n\n"
-    if "pub const MT_OW_FLOOR_2" not in out:
-        out = out.replace("pub const ITEM_SPRITE_DEFS", const_block + "pub const ITEM_SPRITE_DEFS", 1)
+    missing_consts = [line for line in const_block.strip().split("\n") if line and line.split(":")[0].replace("pub const ", "") not in out]
+    if missing_consts:
+        out = out.replace("pub const ITEM_SPRITE_DEFS", "\n".join(missing_consts) + "\n\n" + "pub const ITEM_SPRITE_DEFS", 1)
 
     open(SRC, "w").write(out)
     print("generated: OW tiles=%d DG tiles=%d hero=%d eow=%d edg=%d boss=%d mt_defs=%d" % (
