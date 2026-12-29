@@ -803,7 +803,12 @@ priv fn ppu_draw_metatile(
         }
         .Wall | .BombableWall | .DoorWalkThrough => {
             let wm = ow_wall_metatile(biome, screen_id, tx, ty)
-            let (c1, c2, c3) = ow_wall_colors(wm, pal)
+            let (c1, c2, c3) = if biome is .Hills && wm == MT_OW_TREE_DARK {
+                // Hills palette bg0_2 is Ochre; swap so foliage reads green/olive (also avoids warm-bridge pixel confusion)
+                (bg0_1, bg0_3, bg0_2)
+            } else {
+                ow_wall_colors(wm, pal)
+            }
             ppu_blit_metatile_desc(mut fb, wm, sx, sy, bd, c1, c2, c3, 64i32, 240i32)
         }
         .Water => {
